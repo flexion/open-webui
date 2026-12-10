@@ -300,3 +300,68 @@ class TestOAuthGoogleGroups:
                 "group1", ["user123"], db=None
             )
             mock_groups.update_group_by_id.assert_called()
+
+
+    def _role_mgmt_config(self):
+        mock_config = MagicMock()
+        mock_config.ENABLE_OAUTH_ROLE_MANAGEMENT = True
+        mock_config.OAUTH_ROLES_CLAIM = "groups"
+        mock_config.OAUTH_ALLOWED_ROLES = ["users@company.com"]
+        mock_config.OAUTH_ADMIN_ROLES = ["admin@company.com"]
+        mock_config.DEFAULT_USER_ROLE = "pending"
+        mock_config.OAUTH_EMAIL_CLAIM = "email"
+        return mock_config
+
+    @pytest.mark.asyncio
+    async def test_login_google_token_without_roles_keeps_role(self):
+        """Interactive login: an empty Cloud Identity lookup must not hit the token-exchange deny path."""
+        mock_users = MagicMock()
+        mock_users.get_num_users = AsyncMock(return_value=5)
+        existing_user = MagicMock()
+        existing_user.role = "user"
+
+        with patch(
+            "open_webui.utils.oauth.get_oauth_runtime_config",
+            AsyncMock(return_value=self._role_mgmt_config()),
+        ), patch(
+            "open_webui.utils.oauth.GOOGLE_OAUTH_SCOPE",
+            f"openid email profile {CLOUD_IDENTITY_SCOPE}",
+        ), patch("open_webui.utils.oauth.Users", mock_users), patch.object(
+            self.oauth_manager, "_fetch_google_groups_via_cloud_identity"
+        ) as mock_fetch:
+            mock_fetch.return_value = []
+
+            role = await self.oauth_manager.get_user_role(
+                existing_user,
+                {"email": "user@company.com"},
+                "google",
+                google_access_token="login_token",
+            )
+
+            assert role == "user"
+            mock_fetch.assert_called_once_with("login_token", "user@company.com")
+
+    @pytest.mark.asyncio
+    async def test_token_exchange_without_roles_is_denied(self):
+        """Token exchange (upstream v0.11.4): no readable roles in userinfo or token -> 403."""
+        from fastapi import HTTPException
+
+        mock_users = MagicMock()
+        mock_users.get_num_users = AsyncMock(return_value=5)
+        existing_user = MagicMock()
+        existing_user.role = "user"
+
+        with patch(
+            "open_webui.utils.oauth.get_oauth_runtime_config",
+            AsyncMock(return_value=self._role_mgmt_config()),
+        ), patch(
+            "open_webui.utils.oauth.GOOGLE_OAUTH_SCOPE", "openid email profile"
+        ), patch("open_webui.utils.oauth.Users", mock_users):
+            with pytest.raises(HTTPException) as exc:
+                await self.oauth_manager.get_user_role(
+                    existing_user,
+                    {"email": "user@company.com"},
+                    "microsoft",
+                    access_token="not-a-jwt",
+                )
+            assert exc.value.status_code == 403
