@@ -94,7 +94,7 @@ from open_webui.utils.auth import (
 )
 from open_webui.utils.groups import apply_default_group_assignment
 from open_webui.utils.misc import parse_duration
-from open_webui.utils.validate import validate_profile_image_url
+from open_webui.utils.validate import validate_image_url
 from starlette.responses import RedirectResponse
 
 # Some IdPs put private params in ID token JOSE headers (CAS: client_id, CyberArk: app_id).
@@ -128,6 +128,12 @@ from open_webui.utils.json_codec import JSONCodec
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
+
+GOOGLE_CLOUD_IDENTITY_GROUPS_SCOPE = 'https://www.googleapis.com/auth/cloud-identity.groups.readonly'
+
+
+class GoogleGroupsFetchError(Exception):
+    """The Cloud Identity group lookup could not be completed (as opposed to returning no groups)."""
 
 OAUTH_RESOURCE_PARAMETER_MODES = {'auto', 'include', 'omit'}
 
@@ -191,6 +197,16 @@ def _default_value(value):
     return getattr(value, 'value', value)
 
 
+def _get_roles_claim(claims: dict, claim: str) -> list | str | int | None:
+    """Read nested or flat claims, preserving explicit empty values and zero."""
+    value = claims
+    for key in claim.split('.'):
+        value = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(value, (list, str, int)):
+        value = claims.get(claim)
+    return value if isinstance(value, (list, str, int)) else None
+
+
 async def get_oauth_runtime_config() -> SimpleNamespace:
     keys = [key for key, _default in OAUTH_RUNTIME_CONFIG.values()]
     stored = await Config.get_many(*keys)
@@ -205,7 +221,7 @@ NON_EXPIRING_TOKEN_EXPIRES_AT = 253402300799  # 9999-12-31 23:59:59 UTC
 
 
 def _normalize_token_expiry(token: dict) -> dict:
-    """Ensure a token dict always has a numeric ``expires_at``.
+    """Ensure a token dict always has a numeric access-token ``expires_at``.
 
     Resolution order:
     1. If *expires_at* is already present and non-None, trust it.
@@ -235,16 +251,6 @@ def _normalize_token_expiry(token: dict) -> dict:
             "OAuth token response missing 'expires_in', 'expires_at' and 'refresh_token'; treating token as non-expiring"
         )
         expires_at = NON_EXPIRING_TOKEN_EXPIRES_AT
-
-    id_token = token.get('id_token')
-    if id_token:
-        # Cap at the id_token expiry so pipes and tools never receive an expired JWT
-        try:
-            exp = jwt.decode(id_token, options={'verify_signature': False}).get('exp')
-            if exp is not None:
-                expires_at = min(expires_at, int(exp))
-        except Exception as e:
-            log.debug('Could not read exp from id_token: %s', e)
 
     token['expires_at'] = expires_at
     return token
@@ -352,6 +358,19 @@ def is_in_blocked_groups(group_name: str, groups: list) -> bool:
                 return True
 
     return False
+
+
+def _parse_blocked_groups(value) -> list[str]:
+    """Accept JSON arrays, persisted lists, and comma-separated admin input."""
+    if isinstance(value, str):
+        try:
+            parsed = JSONCodec.loads(value)
+        except JSONCodec.JSONDecodeError:
+            parsed = None
+        value = parsed if isinstance(parsed, list) else [group.strip() for group in value.split(',')]
+    if not isinstance(value, list):
+        return []
+    return [group for group in value if isinstance(group, str) and group]
 
 
 def get_parsed_and_base_url(server_url) -> tuple[urllib.parse.ParseResult, str]:
@@ -1266,7 +1285,7 @@ class OAuthClientManager:
             if token and not token.get('access_token'):
                 error_desc = token.get('error_description', token.get('error', 'Unknown error'))
                 error_message = f'Token exchange failed: {error_desc}'
-                log.error(f'Invalid token response for client_id {client_id}: {token}')
+                log.error('Invalid token response for client_id %s: %s', client_id, error_desc)
                 token = None
 
             if token:
@@ -1375,10 +1394,21 @@ class OAuthManager:
                 )
                 return None
 
+            # SSO integrations may consume the ID token as well as the access token.
+            expires_at = session.expires_at
+            id_token = session.token.get('id_token')
+            if id_token and expires_at is not None:
+                try:
+                    exp = jwt.decode(id_token, options={'verify_signature': False}).get('exp')
+                    if exp is not None:
+                        expires_at = min(expires_at, int(exp))
+                except Exception as e:
+                    log.debug('Could not read exp from id_token: %s', e)
+
             if (
                 force_refresh
-                or session.expires_at is None
-                or datetime.now() + timedelta(minutes=5) >= datetime.fromtimestamp(session.expires_at)
+                or expires_at is None
+                or datetime.now() + timedelta(minutes=5) >= datetime.fromtimestamp(expires_at)
             ):
                 log.debug('Token refresh needed for user %s, provider %s', user_id, session.provider)
                 refreshed_token = await self._refresh_token(session)
@@ -1507,7 +1537,20 @@ class OAuthManager:
             log.error(f'Exception during token refresh for provider {provider}: {e}')
             return None
 
-    async def get_user_role(self, user, user_data, provider=None, access_token=None):
+    async def get_user_role(
+        self,
+        user,
+        user_data,
+        provider=None,
+        *,
+        access_token: str | None = None,
+        google_access_token: str | None = None,
+    ):
+        # Flexion: `access_token` keeps upstream's meaning (a token-exchange token,
+        # whose claims may be read and whose missing roles deny access).
+        # `google_access_token` is the interactive-login provider token used only to
+        # look up Google Cloud Identity groups; it must not trigger the exchange-only
+        # deny path. Either token may be used for the Cloud Identity lookup.
         auth_config = await get_oauth_runtime_config()
         user_count = await Users.get_num_users()
         if user and user_count == 1:
@@ -1531,58 +1574,80 @@ class OAuthManager:
             # Keep existing users at their current role unless the provider sent roles.
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
-            if (
-                    provider == "google"
-                    and access_token
-                    and "https://www.googleapis.com/auth/cloud-identity.groups.readonly"
-                    in GOOGLE_OAUTH_SCOPE
-            ):
-                log.debug(
-                    "Google OAuth with Cloud Identity scope detected - fetching groups via API"
-                )
-                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, "")
-                if user_email:
+            groups_access_token = google_access_token or access_token
+            google_groups_mode = (
+                provider == 'google'
+                and groups_access_token
+                and GOOGLE_CLOUD_IDENTITY_GROUPS_SCOPE in GOOGLE_OAUTH_SCOPE
+            )
+            # Wildcard allowed roles admit everyone, so there is nothing to fail closed on.
+            fail_closed = '*' not in (oauth_allowed_roles or [])
+
+            if google_groups_mode:
+                log.debug('Google OAuth with Cloud Identity scope detected - fetching groups via API')
+                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, '')
+                google_groups = None
+                if not user_email:
+                    log.error('Google groups lookup skipped: no email claim in OAuth user data')
+                else:
                     try:
-                        google_groups = (
-                            await self._fetch_google_groups_via_cloud_identity(
-                                access_token, user_email
-                            )
+                        google_groups = await self._fetch_google_groups_via_cloud_identity(
+                            groups_access_token, user_email
                         )
-                        if "google_groups" not in user_data:
-                            user_data["google_groups"] = google_groups
+                    except GoogleGroupsFetchError as e:
+                        log.error(f'Failed to fetch Google groups for {user_email}: {e}')
 
-                        # Use Google groups as oauth_roles for role determination
-                        oauth_roles = google_groups
-                        log.debug(f"Using Google groups as roles: {oauth_roles}")
-                    except Exception as e:
-                        log.error(f"Failed to fetch Google groups: {e}")
-                        oauth_roles = []
+                if google_groups is not None:
+                    if 'google_groups' not in user_data:
+                        user_data['google_groups'] = google_groups
+                    # Use Google groups as oauth_roles for role determination
+                    oauth_roles = google_groups
+                    log.debug(f'Using Google groups as roles: {oauth_roles}')
 
-            # If not using Google groups or Google groups fetch failed, use traditional claims method
-            if not oauth_roles:
-                # Next block extracts the roles from the user data, accepting nested claims of any depth
-                if oauth_claim and oauth_allowed_roles and oauth_admin_roles:
-                    claim_data = user_data
-                    nested_claims = oauth_claim.split(".")
-                    for nested_claim in nested_claims:
-                        claim_data = claim_data.get(nested_claim, {})
+                # In Google groups mode the groups ARE the roles claim; Google userinfo
+                # carries no roles claim, so falling back to it would skip the role check
+                # entirely and admit the user with DEFAULT_USER_ROLE. Fail closed instead.
+                if not oauth_roles and fail_closed:
+                    reason = (
+                        'Google group lookup failed'
+                        if google_groups is None
+                        else 'user is a member of no Google security groups'
+                    )
+                    log.warning(
+                        f'OAuth login denied for {user_email or "<unknown>"}: {reason} '
+                        f'(Google groups role management, allowed: {oauth_allowed_roles}, '
+                        f'admin: {oauth_admin_roles})'
+                    )
+                    raise HTTPException(
+                        status.HTTP_403_FORBIDDEN,
+                        detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+                    )
 
-                    # Try flat claim structure as alternative
-                    if not claim_data:
-                        claim_data = user_data.get(oauth_claim, {})
+            # If not using Google groups, use traditional claims method
+            if not oauth_roles and not google_groups_mode and oauth_claim:
+                claim_data = _get_roles_claim(user_data, oauth_claim)
+                if claim_data is None and access_token is not None:
+                    # The exchange endpoint has already validated this token with the provider's userinfo endpoint.
+                    try:
+                        token_claims = jwt.decode(access_token, options={'verify_signature': False})
+                        claim_data = _get_roles_claim(token_claims, oauth_claim)
+                    except jwt.PyJWTError as e:
+                        log.debug('Token exchange: cannot decode token claims: %s', e)
 
-                    oauth_roles = []
+                if isinstance(claim_data, list):
+                    oauth_roles = claim_data
+                elif isinstance(claim_data, str):
+                    # Split by the configured separator if present
+                    if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
+                        oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
+                    else:
+                        oauth_roles = [claim_data]
+                elif isinstance(claim_data, int):
+                    oauth_roles = [str(claim_data)]
 
-                    if isinstance(claim_data, list):
-                        oauth_roles = claim_data
-                    elif isinstance(claim_data, str):
-                        # Split by the configured separator if present
-                        if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
-                            oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
-                        else:
-                            oauth_roles = [claim_data]
-                    elif isinstance(claim_data, int):
-                        oauth_roles = [str(claim_data)]
+            if access_token is not None and not oauth_roles and oauth_allowed_roles and '*' not in oauth_allowed_roles:
+                log.warning('Token exchange denied: no readable roles claim in userinfo or the token')
+                raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
             log.debug('Oauth Roles claim: %s', oauth_claim)
             log.debug('User roles from oauth: %s', oauth_roles)
@@ -1632,10 +1697,17 @@ class OAuthManager:
         user_data,
         provider,
         *,
-        access_token=None,
+        access_token: str | None = None,
+        google_access_token: str | None = None,
         db=None,
     ):
-        determined_role = await self.get_user_role(user, user_data, provider, access_token)
+        determined_role = await self.get_user_role(
+            user,
+            user_data,
+            provider,
+            access_token=access_token,
+            google_access_token=google_access_token,
+        )
         if user.role == determined_role:
             return user
 
@@ -1664,7 +1736,13 @@ class OAuthManager:
             user_email: User's email address
 
         Returns:
-            List of group email addresses the user belongs to
+            List of group email addresses the user belongs to (possibly empty
+            when the user genuinely belongs to no security groups).
+
+        Raises:
+            GoogleGroupsFetchError: if the lookup could not be completed (non-200
+            response, network error, malformed response). Callers must not treat
+            a failed lookup as "no groups".
         """
         groups = []
         base_url = "https://content-cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups"
@@ -1709,19 +1787,21 @@ class OAuthManager:
                                 break
                         else:
                             error_text = await resp.text()
-                            log.error(
-                                f"Failed to fetch Google groups (status {resp.status})"
-                            )
+                            api_message = 'non-JSON error response'
                             try:
                                 error_json = json.loads(error_text)
-                                if "error" in error_json:
-                                    log.error(f"API error: {error_json['error'].get('message', 'Unknown error')}")
-                            except json.JSONDecodeError:
-                                log.error("Error response contains non-JSON data")
-                            break
+                                if isinstance(error_json, dict) and 'error' in error_json:
+                                    api_message = error_json['error'].get('message', 'Unknown error')
+                            except (json.JSONDecodeError, AttributeError):
+                                pass
+                            raise GoogleGroupsFetchError(
+                                f'Cloud Identity API returned status {resp.status}: {api_message}'
+                            )
 
+        except GoogleGroupsFetchError:
+            raise
         except Exception as e:
-            log.error(f"Error fetching Google groups via Cloud Identity API: {e}")
+            raise GoogleGroupsFetchError(f'Error calling Cloud Identity API: {e}') from e
 
         log.info(f"Retrieved {len(groups)} Google groups for user {user_email}")
         return groups
@@ -1740,11 +1820,7 @@ class OAuthManager:
         log.debug('Running OAUTH Group management')
         oauth_claim = auth_config.OAUTH_GROUPS_CLAIM
 
-        try:
-            blocked_groups = JSONCodec.loads(auth_config.OAUTH_BLOCKED_GROUPS)
-        except Exception as e:
-            log.exception(f'Error loading OAUTH_BLOCKED_GROUPS: {e}')
-            blocked_groups = []
+        blocked_groups = _parse_blocked_groups(auth_config.OAUTH_BLOCKED_GROUPS)
 
         user_oauth_groups = []
 
@@ -1936,7 +2012,7 @@ class OAuthManager:
                         picture = await resp.read()
                         base64_encoded_picture = base64.b64encode(picture).decode('utf-8')
                         try:
-                            return validate_profile_image_url(f'data:{upstream_mime};base64,{base64_encoded_picture}')
+                            return validate_image_url(f'data:{upstream_mime};base64,{base64_encoded_picture}')
                         except ValueError:
                             log.warning(
                                 f'Rejected OAuth profile picture from {picture_url}: '
@@ -2042,7 +2118,7 @@ class OAuthManager:
             if provider == 'feishu' and isinstance(user_data, dict) and 'data' in user_data:
                 user_data = user_data['data']
             if not user_data:
-                log.warning(f'OAuth callback failed, user data is missing: {token}')
+                log.warning('OAuth callback failed for provider %s, user data is missing', provider)
                 raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
 
             # Extract the "sub" claim, using custom claim if configured
@@ -2129,14 +2205,15 @@ class OAuthManager:
 
             if user:
                 # Role is refreshed here (before the group-management gate below) so that the
-                # gate sees an up-to-date role. `access_token` is threaded through so Google
-                # Cloud Identity group memberships can drive role determination.
+                # gate sees an up-to-date role. The provider token is threaded through as
+                # `google_access_token` so Google Cloud Identity group memberships can drive
+                # role determination without triggering upstream's token-exchange deny path.
                 user = await self.update_user_role_from_oauth(
                     request=request,
                     user=user,
                     user_data=user_data,
                     provider=provider,
-                    access_token=token.get('access_token'),
+                    google_access_token=token.get('access_token'),
                     db=db,
                 )
 
@@ -2222,7 +2299,7 @@ class OAuthManager:
                         name = email
 
                     role = await self.get_user_role(
-                        None, user_data, provider, token.get("access_token")
+                        None, user_data, provider, google_access_token=token.get('access_token')
                     )
 
                     user = await Auths.insert_new_auth(
