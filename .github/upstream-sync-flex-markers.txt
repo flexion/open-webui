@@ -39,3 +39,7 @@ backend/open_webui/migrations/versions/flex0001_dup_email_repair.py	flex0001
 
 # Frontend build heap size; the image build OOMs without it.
 Dockerfile	NODE_OPTIONS="--max-old-space-size=8192"
+
+# Gateway-aware provider icons and model allow-lists (curated model list).
+backend/open_webui/routers/openai.py	def curate_model_list
+backend/open_webui/routers/models.py	gateway ids are

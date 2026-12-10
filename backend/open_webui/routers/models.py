@@ -107,6 +107,13 @@ def get_provider_from_model_id(model_id: str) -> Optional[str]:
     config = _load_provider_config()
     model_id_lower = model_id.lower()
 
+    # Flexion: gateway ids are '<route>/<model>' ('bedrock/us.anthropic.claude-...',
+    # 'anthropic/claude-...'). A route that is itself a provider names it; otherwise drop it.
+    if '/' in model_id_lower:
+        route, model_id_lower = model_id_lower.split('/', 1)
+        if route in config.get('providers', {}):
+            return route
+
     # Check for special aliases first (e.g., 'gpt-' → 'openai')
     for alias, provider in config.get("model_prefix_aliases", {}).items():
         if model_id_lower.startswith(alias.lower()):

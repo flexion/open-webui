@@ -187,6 +187,35 @@ def get_model_management_root_url(url: str, provider: str) -> str:
     return root_url
 
 
+def curate_model_list(fetched, model_ids: list, idx: int) -> dict:
+    """Restrict a fetched model list to model_ids, in model_ids order (Flexion allow-list)."""
+    data = fetched.get('data', []) if isinstance(fetched, dict) else (fetched or [])
+    by_id = {m['id']: m for m in data if isinstance(m, dict) and m.get('id')}
+    return {
+        'object': 'list',
+        'data': [
+            by_id.get(model_id)
+            or {
+                'id': model_id,
+                'name': model_id,
+                'owned_by': 'openai',
+                'openai': {'id': model_id},
+                'urlIdx': idx,
+            }
+            for model_id in model_ids
+        ],
+    }
+
+
+async def _allow_listed_models(fetch, model_ids: list, idx: int) -> dict:
+    try:
+        fetched = await fetch
+    except Exception as e:
+        log.warning('Allow-listed connection %s: model fetch failed, using bare ids: %s', idx, e)
+        fetched = None
+    return curate_model_list(fetched, model_ids, idx)
+
+
 def get_provider_model_loaded_state(model: dict, provider: str, manual_model_ids: bool = False) -> bool | None:
     if provider == 'lmstudio':
         if model.get('loaded_instances'):
@@ -663,21 +692,19 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
                 if len(model_ids) == 0:
                     request_tasks.append(get_models_request(request, url, api_keys[idx], user=user, config=api_config))
                 else:
-                    model_list = {
-                        'object': 'list',
-                        'data': [
-                            {
-                                'id': model_id,
-                                'name': model_id,
-                                'owned_by': 'openai',
-                                'openai': {'id': model_id},
-                                'urlIdx': idx,
-                            }
-                            for model_id in model_ids
-                        ],
-                    }
-
-                    request_tasks.append(asyncio.ensure_future(asyncio.sleep(0, model_list)))
+                    # Flexion: an allow-list still uses the gateway's own model metadata
+                    # (display name, context length, pricing) and keeps the allow-list's order.
+                    # Ids the gateway did not return, or an unreachable gateway, fall back to
+                    # the bare entries upstream creates.
+                    request_tasks.append(
+                        asyncio.ensure_future(
+                            _allow_listed_models(
+                                get_models_request(request, url, api_keys[idx], user=user, config=api_config),
+                                model_ids,
+                                idx,
+                            )
+                        )
+                    )
             else:
                 request_tasks.append(asyncio.ensure_future(asyncio.sleep(0, None)))
 
