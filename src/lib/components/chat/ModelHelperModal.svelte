@@ -165,11 +165,13 @@
 		expandedCategories[key] = !expandedCategories[key];
 	}
 
-	$: categorizedModels = categorizeModels($models);
+	// v0.14 initialises the models store to null until the first fetch completes.
+	$: modelList = $models ?? [];
+	$: categorizedModels = categorizeModels(modelList);
 
 	async function handleSubmit() {
 		if (!taskDescription.trim()) return;
-		if ($models.length === 0) {
+		if (modelList.length === 0) {
 			toast.error($i18n.t('No models available'));
 			return;
 		}
@@ -179,14 +181,14 @@
 		hasSearched = true;
 
 		const defaultModelId = $config?.default_models?.split(',')[0]?.trim();
-		const modelId = defaultModelId || selectedModels[0] || $models[0]?.id;
+		const modelId = defaultModelId || selectedModels[0] || modelList[0]?.id;
 		if (!modelId) {
 			toast.error($i18n.t('No model available for recommendation'));
 			loading = false;
 			return;
 		}
 
-		const availableModels = $models.map((m) => {
+		const availableModels = modelList.map((m) => {
 			const meta = m?.info?.meta ?? {};
 			const entry: Record<string, string> = {
 				id: m.id,
@@ -210,7 +212,7 @@
 				availableModels
 			);
 
-			const validModelIds = new Set($models.map((m) => m.id));
+			const validModelIds = new Set(modelList.map((m) => m.id));
 			recommendations = result.filter((r) => validModelIds.has(r.model_id));
 		} catch (e) {
 			console.error(e);
@@ -299,7 +301,7 @@
 			{:else if recommendations.length > 0}
 				<div class="mt-4 space-y-2">
 					{#each recommendations as rec}
-						{@const model = $models.find((m) => m.id === rec.model_id)}
+						{@const model = modelList.find((m) => m.id === rec.model_id)}
 						<button
 							class="w-full text-left p-3 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-850 transition cursor-pointer flex items-center gap-3"
 							on:click={() => selectModel(rec.model_id)}
