@@ -696,7 +696,7 @@ export const generateModelRecommendation = async (
 ): Promise<{ model_id: string; reason: string }[]> => {
 	let error = null;
 
-	const res = await fetch(`${WEBUI_BASE_URL}/api/v1/tasks/model_recommendation/completions`, {
+	const res = await fetch(`${WEBUI_BASE_URL}/api/v1/system_model/model_recommendation/completions`, {
 		method: 'POST',
 		headers: {
 			Accept: 'application/json',

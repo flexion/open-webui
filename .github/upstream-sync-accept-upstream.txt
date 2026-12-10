@@ -14,3 +14,8 @@
 # if flex changed dependencies, regenerate after the sync.
 package-lock.json
 uv.lock
+
+# v0.14.0 turned routers/tasks.py into the task-management feature and moved the
+# generation endpoints to routers/system_model.py. Flexion's model-recommendation
+# endpoint moved with them (system_model.py), so upstream's tasks.py is correct.
+backend/open_webui/routers/tasks.py

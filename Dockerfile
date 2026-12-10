@@ -33,12 +33,9 @@ ARG UID
 ARG GID
 
 # Set Node.js options (heap limit Allocation failed - JavaScript heap out of memory)
-<<<<<<< HEAD
-ENV NODE_OPTIONS="--max-old-space-size=8192"
-=======
-# Set by CI as a build arg; unset leaves the Node default.
-ARG NODE_OPTIONS
->>>>>>> v0.14.0
+# Set by CI as a build arg. Flexion: default to an 8 GB heap — the vite build OOMs
+# at Node's default and at 4096 on our arm64 builders.
+ARG NODE_OPTIONS="--max-old-space-size=8192"
 
 WORKDIR /app
 
@@ -166,9 +163,9 @@ COPY --chown=$UID:$GID ./backend/requirements*.lock ./
 # Set UV_LINK_MODE to copy to prevent 0-byte file corruption in QEMU arm64 cross-builds
 ENV UV_LINK_MODE=copy
 
-<<<<<<< HEAD
-RUN set -e; \
-    # Strip IPv6 CIDR entries from no_proxy — OrbStack injects ranges like fd07:b51a:cc66::/64
+RUN --mount=from=ghcr.io/astral-sh/uv:0.12.10,source=/uv,target=/bin/uv \
+    set -e; \
+    # Flexion: strip IPv6 CIDR entries from no_proxy — OrbStack injects ranges like fd07:b51a:cc66::/64
     # that httpx cannot parse as URL patterns, causing build failures during model downloads.
     if [ -n "$no_proxy" ]; then \
         no_proxy=$(echo "$no_proxy" | tr ',' '\n' | grep -v ':.*/' | tr '\n' ',' | sed 's/,$//'); \
@@ -178,15 +175,9 @@ RUN set -e; \
         NO_PROXY=$(echo "$NO_PROXY" | tr ',' '\n' | grep -v ':.*/' | tr '\n' ',' | sed 's/,$//'); \
         export NO_PROXY; \
     fi; \
-    pip3 install --no-cache-dir uv; \
-    if [ "$USE_CUDA" = "true" ]; then \
-=======
-RUN --mount=from=ghcr.io/astral-sh/uv:0.12.10,source=/uv,target=/bin/uv \
-    set -e; \
     if [ "$USE_SLIM" = "true" ]; then \
     uv pip install --system --no-deps --require-hashes -r requirements-slim.lock --no-cache-dir; \
     elif [ "$USE_CUDA" = "true" ]; then \
->>>>>>> v0.14.0
     # If you use CUDA the whisper and embedding model will be downloaded on first use
     # fix: pin torch<=2.9.1 - torch 2.10.0 aarch64 wheels cause SIGILL on ARM devices (RPi 4 Cortex-A72) #21349
     pip3 install 'torch<=2.9.1' torchvision torchaudio --index-url https://download.pytorch.org/whl/$USE_CUDA_DOCKER_VER --no-cache-dir; \

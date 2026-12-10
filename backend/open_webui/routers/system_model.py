@@ -30,6 +30,7 @@ from open_webui.utils.task import (
     get_system_model_id,
     image_prompt_generation_template,
     moa_response_generation_template,
+    model_recommendation_template,
     query_generation_template,
     tags_generation_template,
     title_generation_template,
@@ -635,4 +636,90 @@ async def generate_moa_response(request: Request, form_data: dict, user=Depends(
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={'detail': str(e)},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Flexion: model recommendation (ModelHelperModal). Lived in routers/tasks.py up
+# to v0.11.x; upstream v0.14 turned tasks.py into the task-management feature and
+# moved generation endpoints here, so this follows them.
+# ---------------------------------------------------------------------------
+
+DEFAULT_MODEL_RECOMMENDATION_PROMPT_TEMPLATE = """Task: Given a user's description and a list of available models, return JSON recommending 1-3 models.
+
+User wants to: {{TASK_DESCRIPTION}}
+
+Available models:
+{{MODELS_LIST}}
+
+Rules:
+1. Models with type "custom_model_or_pipe" are pipes to external providers (e.g. Google Gemini, Anthropic Claude). Check their name and base_model_id to identify the provider.
+2. Match task to model strengths. Coding -> code models. Images -> image generation models. Video -> video models. Writing -> large general models.
+3. Prefer models whose name, description, or capabilities explicitly match the task.
+4. Use EXACT model IDs from the list. Do not invent IDs.
+5. Return 1-3 recommendations, best first.
+
+Return ONLY this JSON, no markdown, no explanation, no extra text before or after:
+{"recommendations":[{"model_id":"exact_id","reason":"one sentence"}]}
+
+Example valid response:
+{"recommendations":[{"model_id":"gpt-4o","reason":"Strong general-purpose model with vision capabilities"}]}
+
+BEGIN JSON RESPONSE:"""
+
+
+@router.post('/model_recommendation/completions')
+async def generate_model_recommendation(request: Request, form_data: dict, user=Depends(get_verified_user)):
+    models = await add_tether_model(request, user, form_data.get('model'))
+
+    model_id = form_data.get('model')
+    if not model_id or model_id not in models:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+        )
+
+    system_model_id, system_model_params = await get_system_model_generation_config(model_id, models)
+    if system_model_id not in models or system_model_id.startswith('agent:'):
+        system_model_id = model_id
+
+    log.debug('generating model recommendation using model %s for user %s', system_model_id, user.email)
+
+    task_description = form_data.get('task_description', '')
+    available_models = form_data.get('available_models', [])
+
+    models_info_lines = []
+    for m in available_models:
+        parts = [f"ID: {m['id']}"]
+        for key in ['name', 'description', 'owned_by', 'type', 'base_model_id', 'capabilities', 'system_prompt_hint']:
+            if m.get(key):
+                parts.append(f'{key}: {m[key]}')
+        models_info_lines.append('- ' + ', '.join(parts))
+    models_info = '\n'.join(models_info_lines)
+
+    content = await model_recommendation_template(
+        DEFAULT_MODEL_RECOMMENDATION_PROMPT_TEMPLATE, task_description, models_info, user
+    )
+
+    payload = {
+        'model': system_model_id,
+        'messages': [{'role': 'user', 'content': content}],
+        'stream': False,
+        'metadata': {
+            **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
+            'task': str(TASKS.MODEL_RECOMMENDATION),
+            'task_body': form_data,
+        },
+    }
+
+    payload = await process_pipeline_inlet_filter(request, payload, user, models)
+    payload = apply_system_model_params(payload, models, system_model_id, system_model_params)
+
+    try:
+        return await generate_chat_completion(request, form_data=payload, user=user)
+    except Exception:
+        log.error('Exception occurred', exc_info=True)
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={'detail': 'An internal error has occurred.'},
         )

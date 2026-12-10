@@ -1719,11 +1719,9 @@ class OAuthManager(OAuthSessionRefresher):
             log.error(f'Exception during token refresh for provider {provider}: {e}')
             return None
 
-<<<<<<< HEAD
-    async def get_user_role(self, user, user_data, provider=None, access_token=None):
-=======
-    async def get_user_role(self, user, user_data, *, token_claims: dict | None = None):
->>>>>>> v0.14.0
+    async def get_user_role(
+        self, user, user_data, provider=None, access_token=None, *, token_claims: dict | None = None
+    ):
         auth_config = await get_oauth_runtime_config()
         user_count = await Users.get_num_users()
         if user and user_count == 1:
@@ -1747,7 +1745,7 @@ class OAuthManager(OAuthSessionRefresher):
             # Keep existing users at their current role unless the provider sent roles.
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
-<<<<<<< HEAD
+            # Flexion: Google Workspace groups (Cloud Identity API) drive role determination.
             if (
                     provider == "google"
                     and access_token
@@ -1775,37 +1773,22 @@ class OAuthManager(OAuthSessionRefresher):
                         log.error(f"Failed to fetch Google groups: {e}")
                         oauth_roles = []
 
-            # If not using Google groups or Google groups fetch failed, use traditional claims method
-            if not oauth_roles:
-                # Next block extracts the roles from the user data, accepting nested claims of any depth
-                if oauth_claim and oauth_allowed_roles and oauth_admin_roles:
-                    claim_data = user_data
-                    nested_claims = oauth_claim.split(".")
-                    for nested_claim in nested_claims:
-                        claim_data = claim_data.get(nested_claim, {})
-=======
-            if oauth_claim:
+            # Not using Google groups, or the fetch failed: fall back to the configured roles claim.
+            if not oauth_roles and oauth_claim:
                 claim_data = _get_claim(user_data, oauth_claim)
                 if claim_data is None and token_claims is not None:
                     claim_data = _get_claim(token_claims, oauth_claim)
->>>>>>> v0.14.0
 
-                    # Try flat claim structure as alternative
-                    if not claim_data:
-                        claim_data = user_data.get(oauth_claim, {})
-
-                    oauth_roles = []
-
-                    if isinstance(claim_data, list):
-                        oauth_roles = claim_data
-                    elif isinstance(claim_data, str):
-                        # Split by the configured separator if present
-                        if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
-                            oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
-                        else:
-                            oauth_roles = [claim_data]
-                    elif isinstance(claim_data, int):
-                        oauth_roles = [str(claim_data)]
+                if isinstance(claim_data, list):
+                    oauth_roles = claim_data
+                elif isinstance(claim_data, str):
+                    # Split by the configured separator if present
+                    if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
+                        oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
+                    else:
+                        oauth_roles = [claim_data]
+                elif isinstance(claim_data, int):
+                    oauth_roles = [str(claim_data)]
 
             if token_claims is not None and not oauth_roles and oauth_allowed_roles and '*' not in oauth_allowed_roles:
                 log.warning('Token exchange denied: no readable roles claim in userinfo or the token')
@@ -1859,17 +1842,13 @@ class OAuthManager(OAuthSessionRefresher):
         user_data,
         provider,
         *,
-<<<<<<< HEAD
         access_token=None,
-        db=None,
-    ):
-        determined_role = await self.get_user_role(user, user_data, provider, access_token)
-=======
         token_claims: dict | None = None,
         db=None,
     ):
-        determined_role = await self.get_user_role(user, user_data, token_claims=token_claims)
->>>>>>> v0.14.0
+        determined_role = await self.get_user_role(
+            user, user_data, provider, access_token, token_claims=token_claims
+        )
         if user.role == determined_role:
             return user
 
@@ -1887,7 +1866,6 @@ class OAuthManager(OAuthSessionRefresher):
 
         return user
 
-<<<<<<< HEAD
     async def _fetch_google_groups_via_cloud_identity(
         self, access_token: str, user_email: str
     ) -> list[str]:
@@ -1967,13 +1945,11 @@ class OAuthManager(OAuthSessionRefresher):
         user,
         user_data,
         default_permissions,
+        db=None,
+        *,
         provider=None,
         access_token=None,
-        db=None,
-=======
-    async def update_user_groups(
-        self, request, user, user_data, default_permissions, db=None, *, token_claims: dict | None = None
->>>>>>> v0.14.0
+        token_claims: dict | None = None,
     ):
         auth_config = await get_oauth_runtime_config()
         log.debug('Running OAUTH Group management')
@@ -1982,38 +1958,28 @@ class OAuthManager(OAuthSessionRefresher):
         blocked_groups = _parse_blocked_groups(auth_config.OAUTH_BLOCKED_GROUPS)
 
         user_oauth_groups = []
-<<<<<<< HEAD
-=======
-        if oauth_claim:
+        claim_data = None
+
+        # Flexion: Google groups fetched via the Cloud Identity API take precedence.
+        if "google_groups" in user_data:
+            log.debug("Using Google groups from Cloud Identity API for group management")
+            user_oauth_groups = user_data["google_groups"]
+            claim_data = user_oauth_groups
+        elif oauth_claim:
             claim_data = _get_claim(user_data, oauth_claim)
             if claim_data is None and token_claims is not None:
                 claim_data = _get_claim(token_claims, oauth_claim)
->>>>>>> v0.14.0
 
-        # Check if Google groups were fetched via Cloud Identity API
-        if "google_groups" in user_data:
-            log.debug(
-                "Using Google groups from Cloud Identity API for group management"
-            )
-            user_oauth_groups = user_data["google_groups"]
-        else:
-            # Nested claim search for groups claim (traditional method)
-            if oauth_claim:
-                claim_data = user_data
-                nested_claims = oauth_claim.split(".")
-                for nested_claim in nested_claims:
-                    claim_data = claim_data.get(nested_claim, {})
-
-                if isinstance(claim_data, list):
-                    user_oauth_groups = claim_data
-                elif isinstance(claim_data, str):
-                    # Split by the configured separator if present
-                    if OAUTH_GROUPS_SEPARATOR in claim_data:
-                        user_oauth_groups = claim_data.split(OAUTH_GROUPS_SEPARATOR)
-                    else:
-                        user_oauth_groups = [claim_data]
+            if isinstance(claim_data, list):
+                user_oauth_groups = claim_data
+            elif isinstance(claim_data, str):
+                # Split by the configured separator if present
+                if OAUTH_GROUPS_SEPARATOR in claim_data:
+                    user_oauth_groups = claim_data.split(OAUTH_GROUPS_SEPARATOR)
                 else:
-                    user_oauth_groups = []
+                    user_oauth_groups = [claim_data]
+            else:
+                user_oauth_groups = []
 
         user_current_groups: list[GroupModel] = await Groups.get_groups_by_member_id(user.id, db=db)
         if oauth_claim and claim_data is None and token_claims is not None and user_current_groups:
@@ -2509,17 +2475,9 @@ class OAuthManager(OAuthSessionRefresher):
                         detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
                     )
 
-<<<<<<< HEAD
-            jwt_token = create_token(
-                data={'id': user.id},
-                expires_delta=parse_duration(auth_config.JWT_EXPIRES_IN),
-            )
-            # Admins are exempt: their group memberships are managed manually, so an IdP's
-            # group claims must not silently strip a configured admin's group access.
+            # Flexion: admins are exempt — their group memberships are managed manually, so an
+            # IdP's group claims must not silently strip a configured admin's group access.
             if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT and user.role != 'admin':
-=======
-            if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT:
->>>>>>> v0.14.0
                 await self.update_user_groups(
                     request=request,
                     user=user,
