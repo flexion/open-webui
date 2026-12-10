@@ -1,7 +1,8 @@
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 import aiohttp
-from open_webui.utils.oauth import OAuthManager
+from fastapi import HTTPException
+from open_webui.utils.oauth import GoogleGroupsFetchError, OAuthManager
 
 
 # The Cloud Identity scope string that gates Google-groups lookups.
@@ -99,13 +100,11 @@ class TestOAuthGoogleGroups:
         mock_session_context.__aexit__ = AsyncMock(return_value=None)
 
         with patch("aiohttp.ClientSession", return_value=mock_session_context):
-            groups = await self.oauth_manager._fetch_google_groups_via_cloud_identity(
-                access_token="test_token",
-                user_email="user@company.com"
-            )
-
-        # Should return empty list on error
-        assert groups == []
+            with pytest.raises(GoogleGroupsFetchError, match="403"):
+                await self.oauth_manager._fetch_google_groups_via_cloud_identity(
+                    access_token="test_token",
+                    user_email="user@company.com"
+                )
 
     @pytest.mark.asyncio
     async def test_fetch_google_groups_network_error(self):
@@ -120,12 +119,34 @@ class TestOAuthGoogleGroups:
         mock_session_context.__aexit__ = AsyncMock(return_value=None)
 
         with patch("aiohttp.ClientSession", return_value=mock_session_context):
+            with pytest.raises(GoogleGroupsFetchError, match="Network error"):
+                await self.oauth_manager._fetch_google_groups_via_cloud_identity(
+                    access_token="test_token",
+                    user_email="user@company.com"
+                )
+
+    @pytest.mark.asyncio
+    async def test_fetch_google_groups_genuinely_empty(self):
+        """A 200 response with no memberships is an empty list, not an error"""
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value={})
+
+        mock_get_context = MagicMock()
+        mock_get_context.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_get_context.__aexit__ = AsyncMock(return_value=None)
+        mock_session = MagicMock()
+        mock_session.get = MagicMock(return_value=mock_get_context)
+        mock_session_context = MagicMock()
+        mock_session_context.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session_context.__aexit__ = AsyncMock(return_value=None)
+
+        with patch("aiohttp.ClientSession", return_value=mock_session_context):
             groups = await self.oauth_manager._fetch_google_groups_via_cloud_identity(
                 access_token="test_token",
                 user_email="user@company.com"
             )
 
-        # Should return empty list on network error
         assert groups == []
 
     @pytest.mark.asyncio
@@ -300,3 +321,88 @@ class TestOAuthGoogleGroups:
                 "group1", ["user123"], db=None
             )
             mock_groups.update_group_by_id.assert_called()
+
+
+class TestOAuthGoogleGroupsFailClosed:
+    """Google-groups role management must fail closed (403), never fall back to DEFAULT_USER_ROLE."""
+
+    ALLOWED = "flexchat-users@company.com"
+    ADMIN = "flexchat-admins@company.com"
+
+    def setup_method(self):
+        self.oauth_manager = OAuthManager(app=MagicMock())
+
+    def _config(self, allowed=None):
+        config = MagicMock()
+        config.ENABLE_OAUTH_ROLE_MANAGEMENT = True
+        # Google userinfo has no 'groups' claim; this is the claim the old code fell back to.
+        config.OAUTH_ROLES_CLAIM = "groups"
+        config.OAUTH_ALLOWED_ROLES = allowed if allowed is not None else [self.ALLOWED]
+        config.OAUTH_ADMIN_ROLES = [self.ADMIN]
+        config.DEFAULT_USER_ROLE = "user"
+        config.OAUTH_EMAIL_CLAIM = "email"
+        return config
+
+    async def _get_role(self, fetch_mock, user=None, allowed=None):
+        mock_users = MagicMock()
+        mock_users.get_num_users = AsyncMock(return_value=50)
+        with patch(
+            "open_webui.utils.oauth.get_oauth_runtime_config",
+            AsyncMock(return_value=self._config(allowed)),
+        ), patch(
+            "open_webui.utils.oauth.GOOGLE_OAUTH_SCOPE",
+            f"openid email profile {CLOUD_IDENTITY_SCOPE}",
+        ), patch("open_webui.utils.oauth.Users", mock_users), patch.object(
+            self.oauth_manager, "_fetch_google_groups_via_cloud_identity", fetch_mock
+        ):
+            return await self.oauth_manager.get_user_role(
+                user=user,
+                user_data={"email": "someone@company.com"},
+                provider="google",
+                access_token="test_token",
+            )
+
+    @pytest.mark.asyncio
+    async def test_fetch_error_denies(self):
+        fetch = AsyncMock(side_effect=GoogleGroupsFetchError("status 403"))
+        with pytest.raises(HTTPException) as exc:
+            await self._get_role(fetch)
+        assert exc.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_fetch_error_denies_existing_user(self):
+        """An existing user must not keep their stored role when the lookup fails."""
+        existing = MagicMock()
+        existing.role = "user"
+        fetch = AsyncMock(side_effect=GoogleGroupsFetchError("network"))
+        with pytest.raises(HTTPException) as exc:
+            await self._get_role(fetch, user=existing)
+        assert exc.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_zero_groups_denies(self):
+        with pytest.raises(HTTPException) as exc:
+            await self._get_role(AsyncMock(return_value=[]))
+        assert exc.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_unrelated_group_denies(self):
+        with pytest.raises(HTTPException) as exc:
+            await self._get_role(AsyncMock(return_value=["random@company.com"]))
+        assert exc.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_allowed_group_is_user(self):
+        role = await self._get_role(AsyncMock(return_value=["random@company.com", self.ALLOWED]))
+        assert role == "user"
+
+    @pytest.mark.asyncio
+    async def test_admin_group_is_admin(self):
+        role = await self._get_role(AsyncMock(return_value=[self.ADMIN]))
+        assert role == "admin"
+
+    @pytest.mark.asyncio
+    async def test_wildcard_allowed_roles_does_not_deny_on_zero_groups(self):
+        """With OAUTH_ALLOWED_ROLES='*' everyone is admitted; fail-closed does not apply."""
+        role = await self._get_role(AsyncMock(return_value=[]), allowed=["*"])
+        assert role == "user"
