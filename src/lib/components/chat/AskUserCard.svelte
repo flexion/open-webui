@@ -3,6 +3,7 @@
 	import { onDestroy } from 'svelte';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
+	import { settings } from '$lib/stores';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 
 	const i18n: Writable<i18nType> = getContext('i18n');
@@ -87,7 +88,7 @@
 			return answer?.type === 'option' || (answer?.type === 'other' && answer.text.trim() !== '');
 		});
 
-	$: complete = hasAnswers();
+	$: complete = hasAnswers(answers);
 
 	const submit = (selected = answers) => {
 		if (!hasAnswers(selected)) {
@@ -171,25 +172,32 @@
 </script>
 
 {#if show}
-	<section class="my-1 rounded-2xl bg-gray-50/70 px-3.5 py-3 dark:bg-white/[0.035]">
+	<section
+		dir={$settings?.chatDirection === 'auto' ? undefined : $settings?.chatDirection}
+		class="my-1 rounded-2xl bg-base-50/70 px-3.5 py-3 dark:bg-base-0/[0.035]"
+	>
 		<div class="space-y-2">
 			{#if question}
 				{#key question.id}
 					<div class="space-y-2">
 						<div>
-							<div class="flex items-center justify-between gap-3">
-								<div class="text-sm font-medium text-gray-900 dark:text-gray-100">
+							<div
+								dir={$settings?.chatDirection ?? 'auto'}
+								class="flex items-center justify-between gap-3"
+							>
+								<div class="text-sm font-medium text-base-900 dark:text-base-100">
 									{question.header}
 								</div>
 								{#if questions.length > 1}
-									<div
-										class="shrink-0 text-right text-[0.6875rem] text-gray-500 dark:text-gray-400"
-									>
+									<div class="shrink-0 text-end text-[0.6875rem] text-base-500 dark:text-base-400">
 										{questionIndex + 1}/{questions.length}
 									</div>
 								{/if}
 							</div>
-							<div class="mt-0.5 text-xs leading-relaxed text-gray-600 dark:text-gray-300">
+							<div
+								dir={$settings?.chatDirection ?? 'auto'}
+								class="mt-0.5 text-xs leading-relaxed text-base-600 dark:text-base-300"
+							>
 								{question.question}
 							</div>
 						</div>
@@ -199,12 +207,13 @@
 								{#each question.options || [] as option, optionIndex}
 									<button
 										type="button"
-										class="group flex w-full min-w-0 items-baseline gap-2 rounded-lg py-1.5 text-left transition-colors {isSelectedOption(
+										dir={$settings?.chatDirection ?? 'auto'}
+										class="group flex w-full min-w-0 items-baseline gap-2 rounded-lg py-1.5 text-start transition-colors {isSelectedOption(
 											question,
 											optionIndex
 										)
-											? 'text-gray-950 dark:text-white'
-											: 'text-gray-700 hover:text-gray-950 dark:text-gray-300 dark:hover:text-white'}"
+											? 'text-base-950 dark:text-base-0'
+											: 'text-base-700 hover:text-base-950 dark:text-base-300 dark:hover:text-base-0'}"
 										on:click={() => selectOption(question, option, optionIndex)}
 									>
 										<span class="min-w-0 shrink-0 text-xs">{option.label}</span>
@@ -215,14 +224,14 @@
 											placement="top-start"
 										>
 											<span
-												class="block truncate text-xs leading-relaxed text-gray-500 transition-colors group-hover:text-gray-700 dark:text-gray-400 dark:group-hover:text-gray-300"
+												class="block truncate text-xs leading-relaxed text-base-500 transition-colors group-hover:text-base-700 dark:text-base-400 dark:group-hover:text-base-300"
 											>
 												{option.description}
 											</span>
 										</Tooltip>
 										{#if optionIndex === 0}
 											<span
-												class="shrink-0 rounded-full bg-gray-200/70 px-1.5 py-0.5 text-[0.625rem] text-gray-500 dark:bg-white/[0.08] dark:text-gray-400"
+												class="shrink-0 rounded-full bg-base-200/70 px-1.5 py-0.5 text-[0.625rem] text-base-500 dark:bg-base-0/[0.08] dark:text-base-400"
 											>
 												{$i18n.t('Recommended')}
 											</span>
@@ -235,19 +244,22 @@
 								<div class="flex min-w-0 items-baseline gap-2 rounded-lg py-1.5">
 									<div
 										class="shrink-0 text-xs {isSelectedOther(question)
-											? 'text-gray-950 dark:text-white'
-											: 'text-gray-700 dark:text-gray-300'}"
+											? 'text-base-950 dark:text-base-0'
+											: 'text-base-700 dark:text-base-300'}"
 									>
 										{$i18n.t('Other')}
 									</div>
 									<input
-										class="min-w-0 flex-1 bg-transparent text-xs text-gray-800 outline-hidden placeholder:text-gray-400 dark:text-gray-100 dark:placeholder:text-gray-500"
+										aria-label={$i18n.t('Other')}
+										dir={$settings?.chatDirection ?? 'auto'}
+										class="min-w-0 flex-1 bg-transparent text-xs text-base-800 outline-hidden placeholder:text-base-400 dark:text-base-100 dark:placeholder:text-base-500"
 										placeholder={$i18n.t('Type your answer')}
 										value={otherText(question)}
 										on:focus={() => selectOther(question)}
 										on:input={(event) =>
 											updateOther(question, (event.currentTarget as HTMLInputElement).value)}
 										on:keydown={(event) => {
+											if (event.isComposing || event.keyCode === 229) return;
 											if (event.key === 'Enter') {
 												event.preventDefault();
 												advance();
@@ -265,14 +277,14 @@
 				<div class="flex items-center gap-1.5">
 					<button
 						type="button"
-						class="rounded-full py-1 pr-2.5 text-xs text-gray-500 transition-colors hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-100"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-base-500 hover:text-base-800 dark:text-base-400 dark:hover:text-base-100"
 						on:click={cancel}
 					>
 						{$i18n.t('Cancel')}
 					</button>
 					<button
 						type="button"
-						class="rounded-full px-2.5 py-1 text-xs text-gray-500 transition-colors hover:text-gray-800 disabled:opacity-30 dark:text-gray-400 dark:hover:text-gray-100"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-base-500 hover:text-base-800 dark:text-base-400 dark:hover:text-base-100"
 						disabled={questionIndex === 0}
 						on:click={() => (questionIndex -= 1)}
 					>
@@ -282,7 +294,7 @@
 				{#if questionIndex < questions.length - 1}
 					<button
 						type="button"
-						class="rounded-full bg-gray-900 px-3 py-1 text-xs font-medium text-white transition hover:opacity-90 active:scale-[0.98] dark:bg-white dark:text-black"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
 						on:click={() => (questionIndex += 1)}
 					>
 						{$i18n.t('Next')}
@@ -290,7 +302,7 @@
 				{:else}
 					<button
 						type="button"
-						class="rounded-full bg-gray-900 px-3 py-1 text-xs font-medium text-white transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-white dark:text-black"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 disabled:cursor-not-allowed"
 						disabled={!complete}
 						on:click={() => submit()}
 					>

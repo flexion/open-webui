@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import fnmatch
 import hashlib
 import json
@@ -8,6 +9,7 @@ import re
 import sys
 import urllib
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partialmethod
@@ -17,7 +19,7 @@ from urllib.parse import quote
 
 import aiohttp
 import jwt
-from authlib.integrations.starlette_client import OAuth
+from authlib.integrations.starlette_client import OAuth, StarletteOAuth2App
 from authlib.oauth2.rfc6749.errors import OAuth2Error
 from authlib.oidc.core import UserInfo
 from cryptography.fernet import Fernet, InvalidToken
@@ -26,7 +28,13 @@ from fastapi import (
     status,
 )
 from joserfc.errors import BadSignatureError
+from joserfc.jwk import OctKey
 from joserfc.jws import JWSRegistry
+from mcp.client.auth.utils import (
+    is_valid_client_metadata_url,
+    should_use_client_metadata_url,
+    validate_authorization_response_iss,
+)
 from mcp.shared.auth import (
     OAuthClientMetadata as MCPOAuthClientMetadata,
 )
@@ -66,6 +74,7 @@ from open_webui.config import (
     OAUTH_UPDATE_PICTURE_ON_LOGIN,
     OAUTH_USERNAME_CLAIM,
     WEBHOOK_URL,
+    load_oauth_providers,
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
@@ -73,8 +82,10 @@ from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_SSL,
     ENABLE_OAUTH_EMAIL_FALLBACK,
     ENABLE_OAUTH_ID_TOKEN_COOKIE,
+    ENABLE_TOOL_SERVERS,
     OAUTH_CLIENT_INFO_ENCRYPTION_KEY,
     OAUTH_MAX_SESSIONS_PER_USER,
+    REDIS_KEY_PREFIX,
     WEBUI_AUTH_COOKIE_SAME_SITE,
     WEBUI_AUTH_COOKIE_SECURE,
 )
@@ -84,22 +95,34 @@ from open_webui.models.config import Config
 from open_webui.models.groups import GroupForm, GroupModel, Groups, GroupUpdateForm
 from open_webui.models.oauth_sessions import OAuthSessions
 from open_webui.models.users import Users
-from open_webui.retrieval.web.utils import get_ssrf_safe_session, validate_url
+from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_safe_session, validate_url
 from open_webui.utils.auth import (
-    create_token,
-    get_password_hash,
     get_optional_verified_user_from_request,
+    get_password_hash,
     get_verified_user_by_id,
     revoke_user_tokens,
 )
 from open_webui.utils.groups import apply_default_group_assignment
 from open_webui.utils.misc import parse_duration
-from open_webui.utils.validate import validate_profile_image_url
+from open_webui.utils.validate import validate_image_url
 from starlette.responses import RedirectResponse
 
 # Some IdPs put private params in ID token JOSE headers (CAS: client_id, CyberArk: app_id).
 # Authlib exposes no way to pass a registry, so relax it globally; crit, alg and signature checks still apply.
 JWSRegistry.__init__ = partialmethod(JWSRegistry.__init__, strict_check_header=False)
+
+
+class OAuthLoginClient(StarletteOAuth2App):
+    """Authlib client that also verifies ID tokens signed with the client secret."""
+
+    async def parse_id_token(self, token: dict, nonce: Optional[str], **kwargs):
+        header = jwt.get_unverified_header(token['id_token'])
+        if not header['alg'].startswith('HS'):
+            return await super().parse_id_token(token, nonce, **kwargs)
+        secret_key = OctKey.import_key(self.client_secret, {'kid': header['kid']} if 'kid' in header else None)
+        secret_client = copy.copy(self)
+        secret_client.server_metadata = {**self.server_metadata, 'jwks': {'keys': [secret_key.as_dict()]}}
+        return await StarletteOAuth2App.parse_id_token(secret_client, token, nonce, **kwargs)
 
 
 class OAuthClientMetadata(MCPOAuthClientMetadata):
@@ -128,6 +151,41 @@ from open_webui.utils.json_codec import JSONCodec
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
+
+
+async def get_system_oauth_token(request, user):
+    """Get the system OAuth token for a user.
+
+    Primary path: use the oauth_session_id cookie (browser requests).
+    Fallback: look up the user's most recent OAuth session from the DB
+    (covers automations, API calls, and other cookie-less contexts).
+    """
+    oauth_token = None
+    try:
+        oauth_session_id = request.cookies.get('oauth_session_id', None)
+        if oauth_session_id:
+            oauth_token = await request.app.state.oauth_manager.get_oauth_token(
+                user.id,
+                oauth_session_id,
+            )
+
+        # Fallback: no cookie (automation, API key, etc.) — use most recent session
+        if oauth_token is None:
+            sessions = await OAuthSessions.get_sessions_by_user_id(user.id)
+            # Filter out MCP-provider sessions — their token refresh is handled
+            # separately by oauth_client_manager.  Passing them to the SSO
+            # oauth_manager causes a failed refresh and session deletion (#24618).
+            sessions = [s for s in sessions if not (s.provider or '').startswith('mcp:')]
+            if sessions:
+                best = max(sessions, key=lambda s: s.updated_at)
+                oauth_token = await request.app.state.oauth_manager.get_oauth_token(
+                    user.id,
+                    best.id,
+                )
+    except Exception as e:
+        log.error(f'Error getting OAuth token: {e}')
+    return oauth_token
+
 
 OAUTH_RESOURCE_PARAMETER_MODES = {'auto', 'include', 'omit'}
 
@@ -191,6 +249,16 @@ def _default_value(value):
     return getattr(value, 'value', value)
 
 
+def _get_claim(claims: dict, claim: str) -> list | str | int | None:
+    """Read nested or flat claims, preserving explicit empty values and zero."""
+    value = claims
+    for key in claim.split('.'):
+        value = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(value, (list, str, int)):
+        value = claims.get(claim)
+    return value if isinstance(value, (list, str, int)) else None
+
+
 async def get_oauth_runtime_config() -> SimpleNamespace:
     keys = [key for key, _default in OAUTH_RUNTIME_CONFIG.values()]
     stored = await Config.get_many(*keys)
@@ -203,9 +271,12 @@ async def get_oauth_runtime_config() -> SimpleNamespace:
 DEFAULT_TOKEN_EXPIRY_SECONDS = 3600
 NON_EXPIRING_TOKEN_EXPIRES_AT = 253402300799  # 9999-12-31 23:59:59 UTC
 
+# Some OAuth servers send single headers larger than aiohttp's default limit (#34078)
+OAUTH_MAX_FIELD_SIZE = 64 * 1024
+
 
 def _normalize_token_expiry(token: dict) -> dict:
-    """Ensure a token dict always has a numeric ``expires_at``.
+    """Ensure a token dict always has a numeric access-token ``expires_at``.
 
     Resolution order:
     1. If *expires_at* is already present and non-None, trust it.
@@ -235,16 +306,6 @@ def _normalize_token_expiry(token: dict) -> dict:
             "OAuth token response missing 'expires_in', 'expires_at' and 'refresh_token'; treating token as non-expiring"
         )
         expires_at = NON_EXPIRING_TOKEN_EXPIRES_AT
-
-    id_token = token.get('id_token')
-    if id_token:
-        # Cap at the id_token expiry so pipes and tools never receive an expired JWT
-        try:
-            exp = jwt.decode(id_token, options={'verify_signature': False}).get('exp')
-            if exp is not None:
-                expires_at = min(expires_at, int(exp))
-        except Exception as e:
-            log.debug('Could not read exp from id_token: %s', e)
 
     token['expires_at'] = expires_at
     return token
@@ -354,6 +415,19 @@ def is_in_blocked_groups(group_name: str, groups: list) -> bool:
     return False
 
 
+def _parse_blocked_groups(value) -> list[str]:
+    """Accept JSON arrays, persisted lists, and comma-separated admin input."""
+    if isinstance(value, str):
+        try:
+            parsed = JSONCodec.loads(value)
+        except JSONCodec.JSONDecodeError:
+            parsed = None
+        value = parsed if isinstance(parsed, list) else [group.strip() for group in value.split(',')]
+    if not isinstance(value, list):
+        return []
+    return [group for group in value if isinstance(group, str) and group]
+
+
 def get_parsed_and_base_url(server_url) -> tuple[urllib.parse.ParseResult, str]:
     parsed = urllib.parse.urlparse(server_url)
     base_url = f'{parsed.scheme}://{parsed.netloc}'
@@ -391,7 +465,7 @@ async def get_protected_resource_metadata(server_url: str) -> ProtectedResourceM
     resource = None
     scopes = []
     try:
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with aiohttp.ClientSession(trust_env=True, max_field_size=OAUTH_MAX_FIELD_SIZE) as session:
             async with session.post(
                 server_url,
                 json={'jsonrpc': '2.0', 'method': 'initialize', 'params': {}, 'id': 1},
@@ -488,6 +562,32 @@ async def get_discovery_urls(server_url) -> list[str]:
     return metadata.get_discovery_urls(server_url)
 
 
+async def _get_oauth_server_metadata(
+    server_url: str, resource_metadata: ProtectedResourceMetadata
+) -> tuple[OAuthMetadata, str | None]:
+    async with aiohttp.ClientSession(trust_env=True, max_field_size=OAUTH_MAX_FIELD_SIZE) as session:
+        for url in resource_metadata.get_discovery_urls(server_url):
+            async with session.get(url, ssl=AIOHTTP_CLIENT_SESSION_SSL) as response:
+                if response.status != 200:
+                    continue
+                try:
+                    return OAuthMetadata.model_validate(await response.json()), url
+                except Exception as e:
+                    log.error(f'Error parsing OAuth metadata from {url}: {e}')
+
+    if resource_metadata.authorization_servers:
+        raise ValueError(f'Could not discover the OAuth authorization server metadata for {server_url}')
+
+    # MCP 2025-03-26 defines origin-level defaults for servers without discovery.
+    _, base_url = get_parsed_and_base_url(server_url)
+    return OAuthMetadata(
+        issuer=base_url,
+        authorization_endpoint=f'{base_url}/authorize',
+        token_endpoint=f'{base_url}/token',
+        registration_endpoint=f'{base_url}/register',
+    ), None
+
+
 # TODO: Some OAuth providers require Initial Access Tokens (IATs) for dynamic client registration.
 # This is not currently supported.
 async def get_oauth_client_info_with_dynamic_client_registration(
@@ -498,9 +598,6 @@ async def get_oauth_client_info_with_dynamic_client_registration(
     oauth_scope: str | None = None,
 ) -> OAuthClientInformationFull:
     try:
-        oauth_server_metadata = None
-        oauth_server_metadata_url = None
-
         webui_url = await Config.get('webui.url')
         redirect_base_url = (str(webui_url or request.base_url)).rstrip('/')
 
@@ -527,53 +624,23 @@ async def get_oauth_client_info_with_dynamic_client_registration(
         elif resource_metadata.scopes_supported:
             oauth_client_metadata.scope = ' '.join(resource_metadata.scopes_supported)
 
-        discovery_urls = resource_metadata.get_discovery_urls(oauth_server_url)
-        for url in discovery_urls:
-            async with aiohttp.ClientSession(trust_env=True) as session:
-                async with session.get(url, ssl=AIOHTTP_CLIENT_SESSION_SSL) as oauth_server_metadata_response:
-                    if oauth_server_metadata_response.status == 200:
-                        try:
-                            oauth_server_metadata = OAuthMetadata.model_validate(
-                                await oauth_server_metadata_response.json()
-                            )
-                            oauth_server_metadata_url = url
-                            if (
-                                oauth_client_metadata.scope is None
-                                and oauth_server_metadata.scopes_supported is not None
-                            ):
-                                oauth_client_metadata.scope = ' '.join(oauth_server_metadata.scopes_supported)
+        oauth_server_metadata, oauth_server_metadata_url = await _get_oauth_server_metadata(
+            oauth_server_url, resource_metadata
+        )
+        if oauth_client_metadata.scope is None and oauth_server_metadata.scopes_supported is not None:
+            oauth_client_metadata.scope = ' '.join(oauth_server_metadata.scopes_supported)
 
-                            if (
-                                oauth_server_metadata.token_endpoint_auth_methods_supported
-                                and oauth_client_metadata.token_endpoint_auth_method
-                                not in oauth_server_metadata.token_endpoint_auth_methods_supported
-                            ):
-                                # Pick the first supported method from the server
-                                oauth_client_metadata.token_endpoint_auth_method = (
-                                    oauth_server_metadata.token_endpoint_auth_methods_supported[0]
-                                )
-
-                            break
-                        except Exception as e:
-                            log.error(f'Error parsing OAuth metadata from {url}: {e}')
-                            continue
-
-        # Fail fast if authorization server metadata discovery did not resolve an
-        # authorization endpoint. Otherwise registration can still "succeed" (via
-        # the /register fallback below) while issuer/server_metadata stay unset,
-        # which later crashes at authorize time with authlib's
-        # RuntimeError: Missing "authorize_url" value. (#26647)
-        if oauth_server_metadata is None or not oauth_server_metadata.authorization_endpoint:
-            log.error(f'OAuth authorization server metadata discovery failed for {oauth_server_url}')
-            raise Exception(
-                'Could not discover the OAuth authorization server metadata '
-                f'(authorization_endpoint) for {oauth_server_url}. The MCP server must '
-                'expose RFC 8414 / RFC 9728 discovery documents so Open WebUI can '
-                'resolve where to send users to authorize.'
+        if (
+            oauth_server_metadata.token_endpoint_auth_methods_supported
+            and oauth_client_metadata.token_endpoint_auth_method
+            not in oauth_server_metadata.token_endpoint_auth_methods_supported
+        ):
+            oauth_client_metadata.token_endpoint_auth_method = (
+                oauth_server_metadata.token_endpoint_auth_methods_supported[0]
             )
 
         registration_url = None
-        if oauth_server_metadata and oauth_server_metadata.registration_endpoint:
+        if oauth_server_metadata.registration_endpoint:
             registration_url = str(oauth_server_metadata.registration_endpoint)
         else:
             _, base_url = get_parsed_and_base_url(oauth_server_url)
@@ -586,7 +653,7 @@ async def get_oauth_client_info_with_dynamic_client_registration(
         )
 
         # Perform dynamic client registration and return client info
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with aiohttp.ClientSession(trust_env=True, max_field_size=OAUTH_MAX_FIELD_SIZE) as session:
             async with session.post(
                 registration_url, json=registration_data, ssl=AIOHTTP_CLIENT_SESSION_SSL
             ) as oauth_client_registration_response:
@@ -601,6 +668,8 @@ async def get_oauth_client_info_with_dynamic_client_registration(
                     oauth_client_info = OAuthClientInformationFull.model_validate(
                         {
                             **registration_response_json,
+                            # RFC 7591: the server may omit scope; keep the requested one.
+                            'scope': registration_response_json.get('scope') or oauth_client_metadata.scope,
                             'issuer': oauth_server_metadata_url,
                             'server_metadata': oauth_server_metadata,
                             'resource': resource,
@@ -648,9 +717,6 @@ async def get_oauth_client_info_with_static_credentials(
     but skips dynamic client registration entirely.
     """
     try:
-        oauth_server_metadata = None
-        oauth_server_metadata_url = None
-
         webui_url = await Config.get('webui.url')
         redirect_base_url = (str(webui_url or request.base_url)).rstrip('/')
         redirect_uri = f'{redirect_base_url}/oauth/clients/{client_id}/callback'
@@ -658,18 +724,9 @@ async def get_oauth_client_info_with_static_credentials(
         # Discover server metadata (authorization endpoint, token endpoint, scopes, etc.)
         resource_metadata = await get_protected_resource_metadata(oauth_server_url)
         resource = resource_metadata.resource
-        discovery_urls = resource_metadata.get_discovery_urls(oauth_server_url)
-        for url in discovery_urls:
-            async with aiohttp.ClientSession(trust_env=True) as session:
-                async with session.get(url, ssl=AIOHTTP_CLIENT_SESSION_SSL) as resp:
-                    if resp.status == 200:
-                        try:
-                            oauth_server_metadata = OAuthMetadata.model_validate(await resp.json())
-                            oauth_server_metadata_url = url
-                            break
-                        except Exception as e:
-                            log.error(f'Error parsing OAuth metadata from {url}: {e}')
-                            continue
+        oauth_server_metadata, oauth_server_metadata_url = await _get_oauth_server_metadata(
+            oauth_server_url, resource_metadata
+        )
 
         # Use scopes from the Protected Resource Metadata (RFC 9728) if available.
         # Unlike the Authorization Server's scopes_supported (which is a full catalog
@@ -682,11 +739,14 @@ async def get_oauth_client_info_with_static_credentials(
         # Determine token_endpoint_auth_method
         token_endpoint_auth_method = 'client_secret_post'
         if (
-            oauth_server_metadata
-            and oauth_server_metadata.token_endpoint_auth_methods_supported
+            oauth_server_metadata.token_endpoint_auth_methods_supported
             and token_endpoint_auth_method not in oauth_server_metadata.token_endpoint_auth_methods_supported
         ):
-            token_endpoint_auth_method = oauth_server_metadata.token_endpoint_auth_methods_supported[0]
+            # List order is no preference; prefer a method that sends the secret
+            if 'client_secret_basic' in oauth_server_metadata.token_endpoint_auth_methods_supported:
+                token_endpoint_auth_method = 'client_secret_basic'
+            else:
+                token_endpoint_auth_method = oauth_server_metadata.token_endpoint_auth_methods_supported[0]
 
         oauth_client_info = OAuthClientInformationFull(
             client_id=oauth_client_id,
@@ -708,6 +768,81 @@ async def get_oauth_client_info_with_static_credentials(
     except Exception as e:
         log.error(f'Exception building static OAuth client info: {e}')
         raise e
+
+
+async def get_oauth_client_info_with_client_id_metadata_document(
+    request,
+    client_id: str,
+    oauth_server_url: str,
+    oauth_scope: str | None = None,
+) -> OAuthClientInformationFull:
+    """
+    Build an OAuthClientInformationFull whose client_id is the URL of a Client ID Metadata
+    Document served by Open WebUI (MCP authorization spec). The authorization server fetches
+    that URL itself, so nothing is registered and there is no client secret.
+    """
+    try:
+        webui_url = await Config.get('webui.url')
+        base_url = (str(webui_url or request.base_url)).rstrip('/')
+        client_metadata_url = f'{base_url}/oauth/clients/{client_id}/metadata'
+        if not is_valid_client_metadata_url(client_metadata_url):
+            raise ValueError(
+                f'Client ID Metadata Documents need Open WebUI at a public HTTPS address (WEBUI_URL), not {base_url}'
+            )
+
+        resource_metadata = await get_protected_resource_metadata(oauth_server_url)
+        oauth_server_metadata, oauth_server_metadata_url = await _get_oauth_server_metadata(
+            oauth_server_url, resource_metadata
+        )
+        if not should_use_client_metadata_url(oauth_server_metadata, client_metadata_url):
+            raise ValueError("This server doesn't accept Client ID Metadata Documents")
+
+        # Same least-privilege scope choice as the static-credentials flow.
+        scope = (' '.join(oauth_scope.replace(',', ' ').split()) if oauth_scope else None) or (
+            ' '.join(resource_metadata.scopes_supported) if resource_metadata.scopes_supported else None
+        )
+
+        oauth_client_info = OAuthClientInformationFull(
+            # LICENSE covers this Open WebUI OAuth client identifier.
+            # Do not alter, remove, obscure, or replace it except as LICENSE permits:
+            # https://docs.openwebui.com/license.
+            client_name='Open WebUI',
+            client_id=client_metadata_url,
+            redirect_uris=[f'{base_url}/oauth/clients/{client_id}/callback'],
+            grant_types=['authorization_code', 'refresh_token'],
+            response_types=['code'],
+            scope=scope,
+            token_endpoint_auth_method='none',
+            issuer=oauth_server_metadata_url,
+            server_metadata=oauth_server_metadata,
+            resource=resource_metadata.resource,
+        )
+
+        log.info('Client ID Metadata Document client info built at %s', client_metadata_url)
+        return oauth_client_info
+    except Exception as e:
+        log.error(f'Exception building Client ID Metadata Document client info: {e}')
+        raise e
+
+
+def get_client_id_metadata_document(oauth_client_info: OAuthClientInformationFull) -> dict | None:
+    """The Client ID Metadata Document for a client whose client_id is its own URL, else None."""
+    if not is_valid_client_metadata_url(oauth_client_info.client_id):
+        return None
+
+    return oauth_client_info.model_dump(
+        mode='json',
+        exclude_none=True,
+        include={
+            'client_id',
+            'client_name',
+            'redirect_uris',
+            'grant_types',
+            'response_types',
+            'scope',
+            'token_endpoint_auth_method',
+        },
+    )
 
 
 def resolve_oauth_client_info(connection: dict) -> dict:
@@ -776,6 +911,11 @@ def should_send_oauth_resource(client_info: OAuthClientInformationFull | None) -
     return not scope_has_resource_indicator(client_info.scope)
 
 
+def uses_google_authorization_server(client_info: OAuthClientInformationFull) -> bool:
+    server_metadata = client_info.server_metadata
+    return server_metadata is not None and server_metadata.authorization_endpoint.host == 'accounts.google.com'
+
+
 def build_oauth_request_params(client_info: OAuthClientInformationFull | None) -> dict:
     if not client_info:
         return {}
@@ -785,13 +925,14 @@ def build_oauth_request_params(client_info: OAuthClientInformationFull | None) -
         params['scope'] = client_info.scope
     if should_send_oauth_resource(client_info):
         params['resource'] = client_info.resource
+    # Google only issues a refresh token for offline access, and only re-issues it on a fresh consent.
+    if uses_google_authorization_server(client_info):
+        params['access_type'] = 'offline'
+        params['prompt'] = 'consent'
     return params
 
 
-async def recover_static_oauth_client_metadata(connection: dict, oauth_client_info: dict) -> dict:
-    if connection.get('auth_type') != 'oauth_2.1_static':
-        return oauth_client_info
-
+async def recover_oauth_client_metadata(connection: dict, oauth_client_info: dict) -> dict:
     if oauth_client_info.get('scope') and oauth_client_info.get('resource'):
         return oauth_client_info
 
@@ -802,13 +943,13 @@ async def recover_static_oauth_client_metadata(connection: dict, oauth_client_in
     try:
         resource_metadata = await get_protected_resource_metadata(server_url)
     except Exception as e:
-        log.debug('Unable to recover static OAuth metadata for %s: %s', server_url, e)
+        log.debug('Unable to recover OAuth metadata for %s: %s', server_url, e)
         return oauth_client_info
 
     recovered = {**oauth_client_info}
     if not recovered.get('scope') and resource_metadata.scopes_supported:
         recovered['scope'] = ' '.join(resource_metadata.scopes_supported)
-        log.info('Recovered static OAuth scopes for %s from protected resource metadata', server_url)
+        log.info('Recovered OAuth scopes for %s from protected resource metadata', server_url)
 
     if not recovered.get('resource') and resource_metadata.resource:
         recovered['resource'] = resource_metadata.resource
@@ -816,7 +957,61 @@ async def recover_static_oauth_client_metadata(connection: dict, oauth_client_in
     return recovered
 
 
-class OAuthClientManager:
+OAUTH_REFRESH_LOCK_TIMEOUT = 60
+OAUTH_REFRESH_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+class OAuthSessionRefresher:
+    async def _refresh_token(self, session) -> dict:
+        """
+        Refresh an OAuth token if needed, with concurrency protection.
+
+        Args:
+            session: The OAuth session object
+
+        Returns:
+            dict: Refreshed token data, or None if refresh failed
+        """
+        redis = self.app.state.redis
+        if redis:
+            # Shared across workers and replicas
+            refresh_lock = redis.lock(
+                f'{REDIS_KEY_PREFIX}:oauth:refresh_lock:{session.id}',
+                timeout=OAUTH_REFRESH_LOCK_TIMEOUT,
+                blocking_timeout=OAUTH_REFRESH_LOCK_TIMEOUT,
+            )
+        else:
+            refresh_lock = OAUTH_REFRESH_LOCKS.setdefault(session.id, asyncio.Lock())
+
+        # Cancel a stalled refresh before another worker can acquire the expired lease
+        async with refresh_lock, asyncio.timeout(OAUTH_REFRESH_LOCK_TIMEOUT / 2):
+            # Another request may have refreshed while we waited; its refresh token is now spent
+            current_session = await OAuthSessions.get_session_by_id(session.id)
+            if current_session and current_session.token != session.token:
+                return current_session.token
+
+            try:
+                # Perform the actual refresh
+                refreshed_token = await self._perform_token_refresh(session)
+
+                if refreshed_token:
+                    # Update the session with new token data
+                    session = await OAuthSessions.update_session_by_id(session.id, refreshed_token)
+                    log.info('Successfully refreshed token for session %s', session.id)
+                    return session.token
+                else:
+                    log.error(f'Failed to refresh token for session {session.id}')
+                    return None
+
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                # Transient provider failure: the grant is still valid, keep the session
+                raise
+            except Exception as e:
+                log.error(f'Error refreshing token for session {session.id}: {e}')
+                return None
+
+
+class OAuthClientManager(OAuthSessionRefresher):
     def __init__(self, app):
         self.oauth = OAuth()
         self.app = app
@@ -877,6 +1072,9 @@ class OAuthClientManager:
         Lazy-load an OAuth client from the current TOOL_SERVER_CONNECTIONS
         config if it hasn't been registered on this node yet.
         """
+        if not ENABLE_TOOL_SERVERS:
+            raise HTTPException(status_code=403, detail='Tool servers are disabled')
+
         if client_id in self.clients:
             return self.clients[client_id]['client']
 
@@ -888,7 +1086,7 @@ class OAuthClientManager:
         for connection in connections or []:
             if connection.get('type', 'openapi') != 'mcp':
                 continue
-            if connection.get('auth_type', 'none') not in ('oauth_2.1', 'oauth_2.1_static'):
+            if connection.get('auth_type', 'none') not in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'):
                 continue
 
             server_id = (connection.get('info') or {}).get('id')
@@ -905,13 +1103,14 @@ class OAuthClientManager:
 
             try:
                 oauth_client_info = resolve_oauth_client_info(connection)
-                oauth_client_info = await recover_static_oauth_client_metadata(connection, oauth_client_info)
+                oauth_client_info = await recover_oauth_client_metadata(connection, oauth_client_info)
                 oauth_client_info = apply_connection_oauth_options(connection, oauth_client_info)
                 return self.add_client(expected_client_id, OAuthClientInformationFull(**oauth_client_info))['client']
             except InvalidToken:
                 log.error(
                     'Failed to lazily add OAuth client %s from config: InvalidToken. '
-                    'Stored OAuth client data is invalid; reconnect this tool server.',
+                    'Stored OAuth client data is invalid; reconnect this tool server. '
+                    'Is WEBUI_SECRET_KEY set and unchanged?',
                     expected_client_id,
                 )
                 continue
@@ -970,6 +1169,12 @@ class OAuthClientManager:
                 ) as resp:
                     if resp.status < 400:
                         return True
+
+                    # Bot challenge pages echo the request URL, so their keywords say nothing about the client
+                    if resp.headers.get('cf-mitigated'):
+                        log.debug('Skipping OAuth preflight for client %s: bot challenge', client_info.client_id)
+                        return True
+
                     response_text = await resp.text()
 
                     error = None
@@ -1009,6 +1214,9 @@ class OAuthClientManager:
         return True
 
     async def get_client(self, client_id):
+        if not ENABLE_TOOL_SERVERS:
+            raise HTTPException(status_code=403, detail='Tool servers are disabled')
+
         if client_id not in self.clients:
             await self.ensure_client_from_config(client_id)
 
@@ -1016,6 +1224,9 @@ class OAuthClientManager:
         return client['client'] if client else None
 
     async def get_client_info(self, client_id):
+        if not ENABLE_TOOL_SERVERS:
+            raise HTTPException(status_code=403, detail='Tool servers are disabled')
+
         if client_id not in self.clients:
             await self.ensure_client_from_config(client_id)
 
@@ -1045,7 +1256,7 @@ class OAuthClientManager:
             # Get the OAuth session
             session = await OAuthSessions.get_session_by_provider_and_user_id(client_id, user_id)
             if not session:
-                log.warning(f'No OAuth session found for user {user_id}, client_id {client_id}')
+                log.debug('No OAuth session found for user %s, client_id %s', user_id, client_id)
                 return None
 
             if (
@@ -1067,33 +1278,6 @@ class OAuthClientManager:
 
         except Exception as e:
             log.error(f'Error getting OAuth token for user {user_id}: {e}')
-            return None
-
-    async def _refresh_token(self, session) -> dict:
-        """
-        Refresh an OAuth token if needed, with concurrency protection.
-
-        Args:
-            session: The OAuth session object
-
-        Returns:
-            dict: Refreshed token data, or None if refresh failed
-        """
-        try:
-            # Perform the actual refresh
-            refreshed_token = await self._perform_token_refresh(session)
-
-            if refreshed_token:
-                # Update the session with new token data
-                session = await OAuthSessions.update_session_by_id(session.id, refreshed_token)
-                log.info('Successfully refreshed token for session %s', session.id)
-                return session.token
-            else:
-                log.error(f'Failed to refresh token for session {session.id}')
-                return None
-
-        except Exception as e:
-            log.error(f'Error refreshing token for session {session.id}: {e}')
             return None
 
     async def _perform_token_refresh(self, session) -> dict:
@@ -1120,14 +1304,8 @@ class OAuthClientManager:
                 log.error(f'No OAuth client found for provider {client_id}')
                 return None
 
-            token_endpoint = None
-            async with aiohttp.ClientSession(trust_env=True) as session_http:
-                async with session_http.get(await self.get_server_metadata_url(client_id)) as r:
-                    if r.status == 200:
-                        openid_data = await r.json()
-                        token_endpoint = openid_data.get('token_endpoint')
-                    else:
-                        log.error(f'Failed to fetch OpenID configuration for client_id {client_id}')
+            metadata = await client.load_server_metadata()
+            token_endpoint = metadata.get('token_endpoint') or client.access_token_url
             if not token_endpoint:
                 log.error(f'No token endpoint found for client_id {client_id}')
                 return None
@@ -1142,8 +1320,16 @@ class OAuthClientManager:
             if should_send_oauth_resource(client_info):
                 refresh_data['resource'] = client_info.resource
 
+            refresh_headers = {'Content-Type': 'application/x-www-form-urlencoded'}
             if hasattr(client, 'client_secret') and client.client_secret:
-                refresh_data['client_secret'] = client.client_secret
+                if client.client_kwargs.get('token_endpoint_auth_method') == 'client_secret_basic':
+                    refresh_headers['Authorization'] = aiohttp.encode_basic_auth(
+                        client.client_id, client.client_secret, encoding='latin1'
+                    )
+                    # Some providers reject a body client_id next to Basic as a second credential (#19415)
+                    del refresh_data['client_id']
+                else:
+                    refresh_data['client_secret'] = client.client_secret
 
             # Add scope if available in client kwargs (some providers require it on refresh)
             if (
@@ -1154,11 +1340,11 @@ class OAuthClientManager:
                 refresh_data['scope'] = client.client_kwargs['scope']
 
             # Make refresh request
-            async with aiohttp.ClientSession(trust_env=True) as session_http:
+            async with aiohttp.ClientSession(trust_env=True, max_field_size=OAUTH_MAX_FIELD_SIZE) as session_http:
                 async with session_http.post(
                     token_endpoint,
                     data=refresh_data,
-                    headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                    headers=refresh_headers,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 ) as r:
                     if r.status == 200:
@@ -1175,8 +1361,12 @@ class OAuthClientManager:
                     else:
                         error_text = await r.text()
                         log.error(f'Token refresh failed for client_id {client_id}: {r.status} - {error_text}')
+                        if r.status == 429 or r.status >= 500:
+                            r.raise_for_status()
                         return None
 
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise
         except Exception as e:
             log.error(f'Exception during token refresh for client_id {client_id}: {e}')
             return None
@@ -1203,9 +1393,13 @@ class OAuthClientManager:
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail='OAuth authorization state was not generated',
                 )
+            # Keep the URL out of the session cookie; long scope lists push it past the browser size limit
+            authorization_url = auth_data.pop('url')
+            # Without a stored nonce authlib skips verifying the id_token, which MCP never uses (#34504)
+            auth_data.pop('nonce', None)
             auth_data['user_id'] = user_id
             await client.save_authorize_data(request, redirect_uri=redirect_uri_str, **auth_data)
-            return RedirectResponse(auth_data['url'], status_code=302)
+            return RedirectResponse(authorization_url, status_code=302)
         except RuntimeError as e:
             # authlib raises RuntimeError('Missing "authorize_url" value') when the
             # authorization endpoint could not be resolved from server metadata.
@@ -1252,6 +1446,10 @@ class OAuthClientManager:
                     detail='OAuth callback user does not match authenticated session',
                 )
 
+            # A client with no discovery URL got its metadata from the server origin, so there is no issuer to check
+            if client_info.issuer:
+                validate_authorization_response_iss(request.query_params.get('iss'), client_info.server_metadata)
+
             # Note: Do NOT pass client_id/client_secret explicitly here.
             # The Authlib client already has these configured during add_client().
             # Passing them again causes Authlib to concatenate them (e.g., "ID1,ID1"),
@@ -1266,7 +1464,7 @@ class OAuthClientManager:
             if token and not token.get('access_token'):
                 error_desc = token.get('error_description', token.get('error', 'Unknown error'))
                 error_message = f'Token exchange failed: {error_desc}'
-                log.error(f'Invalid token response for client_id {client_id}: {token}')
+                log.error('Invalid token response for client_id %s: %s', client_id, error_desc)
                 token = None
 
             if token:
@@ -1277,6 +1475,12 @@ class OAuthClientManager:
                     sessions = await OAuthSessions.get_sessions_by_user_id(user_id)
                     for session in sessions:
                         if session.provider == client_id:
+                            log.warning(
+                                'Reconnect for user %s, client_id %s, deleting session %s',
+                                user_id,
+                                client_id,
+                                session.id,
+                            )
                             await OAuthSessions.delete_session_by_id(session.id)
 
                     session = await OAuthSessions.create_session(
@@ -1317,19 +1521,29 @@ class OAuthClientManager:
         return response
 
 
-class OAuthManager:
+class OAuthManager(OAuthSessionRefresher):
     def __init__(self, app):
         self.oauth = OAuth()
+        self.oauth.oauth2_client_cls = OAuthLoginClient
         self.app = app
 
         self._clients = {}
 
-        for name, provider_config in OAUTH_PROVIDERS.items():
+    async def initialize(self):
+        # Provider connections are fixed for this worker's lifetime.
+        await load_oauth_providers()
+
+        for name, provider_config in list(OAUTH_PROVIDERS.items()):
             if 'register' not in provider_config:
                 log.error(f'OAuth provider {name} missing register function')
                 continue
 
-            client = provider_config['register'](self.oauth)
+            try:
+                client = provider_config['register'](self.oauth)
+            except (ValueError, TypeError) as e:
+                log.error('Error registering OAuth provider %s: %s', name, e)
+                OAUTH_PROVIDERS.pop(name)
+                continue
             self._clients[name] = client
 
     def get_client(self, provider_name):
@@ -1375,10 +1589,21 @@ class OAuthManager:
                 )
                 return None
 
+            # SSO integrations may consume the ID token as well as the access token.
+            expires_at = session.expires_at
+            id_token = session.token.get('id_token')
+            if id_token and expires_at is not None:
+                try:
+                    exp = jwt.decode(id_token, options={'verify_signature': False}).get('exp')
+                    if exp is not None:
+                        expires_at = min(expires_at, int(exp))
+                except Exception as e:
+                    log.debug('Could not read exp from id_token: %s', e)
+
             if (
                 force_refresh
-                or session.expires_at is None
-                or datetime.now() + timedelta(minutes=5) >= datetime.fromtimestamp(session.expires_at)
+                or expires_at is None
+                or datetime.now() + timedelta(minutes=5) >= datetime.fromtimestamp(expires_at)
             ):
                 log.debug('Token refresh needed for user %s, provider %s', user_id, session.provider)
                 refreshed_token = await self._refresh_token(session)
@@ -1395,33 +1620,6 @@ class OAuthManager:
 
         except Exception as e:
             log.error(f'Error getting OAuth token for user {user_id}: {e}')
-            return None
-
-    async def _refresh_token(self, session) -> dict:
-        """
-        Refresh an OAuth token if needed, with concurrency protection.
-
-        Args:
-            session: The OAuth session object
-
-        Returns:
-            dict: Refreshed token data, or None if refresh failed
-        """
-        try:
-            # Perform the actual refresh
-            refreshed_token = await self._perform_token_refresh(session)
-
-            if refreshed_token:
-                # Update the session with new token data
-                session = await OAuthSessions.update_session_by_id(session.id, refreshed_token)
-                log.info('Successfully refreshed token for session %s', session.id)
-                return session.token
-            else:
-                log.error(f'Failed to refresh token for session {session.id}')
-                return None
-
-        except Exception as e:
-            log.error(f'Error refreshing token for session {session.id}: {e}')
             return None
 
     async def _perform_token_refresh(self, session) -> dict:
@@ -1457,6 +1655,8 @@ class OAuthManager:
                         token_endpoint = openid_data.get('token_endpoint')
                     else:
                         log.error(f'Failed to fetch OpenID configuration for provider {provider}')
+                        if r.status == 429 or r.status >= 500:
+                            r.raise_for_status()
             if not token_endpoint:
                 log.error(f'No token endpoint found for provider {provider}')
                 return None
@@ -1467,9 +1667,17 @@ class OAuthManager:
                 'refresh_token': token_data['refresh_token'],
                 'client_id': client.client_id,
             }
+            refresh_headers = {'Content-Type': 'application/x-www-form-urlencoded'}
             # Add client_secret if available (some providers require it)
             if hasattr(client, 'client_secret') and client.client_secret:
-                refresh_data['client_secret'] = client.client_secret
+                if client.client_kwargs.get('token_endpoint_auth_method') == 'client_secret_basic':
+                    refresh_headers['Authorization'] = aiohttp.encode_basic_auth(
+                        client.client_id, client.client_secret, encoding='latin1'
+                    )
+                    if not OAUTH_ACCESS_TOKEN_REQUEST_INCLUDE_CLIENT_ID:
+                        del refresh_data['client_id']
+                else:
+                    refresh_data['client_secret'] = client.client_secret
 
             # Add scope if available in client kwargs (some providers require it on refresh)
             if (
@@ -1484,7 +1692,7 @@ class OAuthManager:
                 async with session_http.post(
                     token_endpoint,
                     data=refresh_data,
-                    headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                    headers=refresh_headers,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 ) as r:
                     if r.status == 200:
@@ -1501,13 +1709,21 @@ class OAuthManager:
                     else:
                         error_text = await r.text()
                         log.error(f'Token refresh failed for provider {provider}: {r.status} - {error_text}')
+                        if r.status == 429 or r.status >= 500:
+                            r.raise_for_status()
                         return None
 
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise
         except Exception as e:
             log.error(f'Exception during token refresh for provider {provider}: {e}')
             return None
 
+<<<<<<< HEAD
     async def get_user_role(self, user, user_data, provider=None, access_token=None):
+=======
+    async def get_user_role(self, user, user_data, *, token_claims: dict | None = None):
+>>>>>>> v0.14.0
         auth_config = await get_oauth_runtime_config()
         user_count = await Users.get_num_users()
         if user and user_count == 1:
@@ -1531,6 +1747,7 @@ class OAuthManager:
             # Keep existing users at their current role unless the provider sent roles.
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
+<<<<<<< HEAD
             if (
                     provider == "google"
                     and access_token
@@ -1566,6 +1783,12 @@ class OAuthManager:
                     nested_claims = oauth_claim.split(".")
                     for nested_claim in nested_claims:
                         claim_data = claim_data.get(nested_claim, {})
+=======
+            if oauth_claim:
+                claim_data = _get_claim(user_data, oauth_claim)
+                if claim_data is None and token_claims is not None:
+                    claim_data = _get_claim(token_claims, oauth_claim)
+>>>>>>> v0.14.0
 
                     # Try flat claim structure as alternative
                     if not claim_data:
@@ -1583,6 +1806,10 @@ class OAuthManager:
                             oauth_roles = [claim_data]
                     elif isinstance(claim_data, int):
                         oauth_roles = [str(claim_data)]
+
+            if token_claims is not None and not oauth_roles and oauth_allowed_roles and '*' not in oauth_allowed_roles:
+                log.warning('Token exchange denied: no readable roles claim in userinfo or the token')
+                raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
             log.debug('Oauth Roles claim: %s', oauth_claim)
             log.debug('User roles from oauth: %s', oauth_roles)
@@ -1632,10 +1859,17 @@ class OAuthManager:
         user_data,
         provider,
         *,
+<<<<<<< HEAD
         access_token=None,
         db=None,
     ):
         determined_role = await self.get_user_role(user, user_data, provider, access_token)
+=======
+        token_claims: dict | None = None,
+        db=None,
+    ):
+        determined_role = await self.get_user_role(user, user_data, token_claims=token_claims)
+>>>>>>> v0.14.0
         if user.role == determined_role:
             return user
 
@@ -1653,6 +1887,7 @@ class OAuthManager:
 
         return user
 
+<<<<<<< HEAD
     async def _fetch_google_groups_via_cloud_identity(
         self, access_token: str, user_email: str
     ) -> list[str]:
@@ -1735,18 +1970,25 @@ class OAuthManager:
         provider=None,
         access_token=None,
         db=None,
+=======
+    async def update_user_groups(
+        self, request, user, user_data, default_permissions, db=None, *, token_claims: dict | None = None
+>>>>>>> v0.14.0
     ):
         auth_config = await get_oauth_runtime_config()
         log.debug('Running OAUTH Group management')
         oauth_claim = auth_config.OAUTH_GROUPS_CLAIM
 
-        try:
-            blocked_groups = JSONCodec.loads(auth_config.OAUTH_BLOCKED_GROUPS)
-        except Exception as e:
-            log.exception(f'Error loading OAUTH_BLOCKED_GROUPS: {e}')
-            blocked_groups = []
+        blocked_groups = _parse_blocked_groups(auth_config.OAUTH_BLOCKED_GROUPS)
 
         user_oauth_groups = []
+<<<<<<< HEAD
+=======
+        if oauth_claim:
+            claim_data = _get_claim(user_data, oauth_claim)
+            if claim_data is None and token_claims is not None:
+                claim_data = _get_claim(token_claims, oauth_claim)
+>>>>>>> v0.14.0
 
         # Check if Google groups were fetched via Cloud Identity API
         if "google_groups" in user_data:
@@ -1774,6 +2016,9 @@ class OAuthManager:
                     user_oauth_groups = []
 
         user_current_groups: list[GroupModel] = await Groups.get_groups_by_member_id(user.id, db=db)
+        if oauth_claim and claim_data is None and token_claims is not None and user_current_groups:
+            log.warning('Token exchange denied: no readable groups claim in userinfo or the token')
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
         all_available_groups: list[GroupModel] = await Groups.get_all_groups(db=db)
 
         # Create groups if they don't exist and creation is enabled
@@ -1787,7 +2032,7 @@ class OAuthManager:
             log.debug('Using creator ID %s for potential group creation.', creator_id)
 
             for group_name in user_oauth_groups:
-                if group_name not in all_group_names:
+                if group_name not in all_group_names and not is_in_blocked_groups(group_name, blocked_groups):
                     log.info("Group '%s' not found via OAuth claim. Creating group...", group_name)
                     try:
                         new_group_form = GroupForm(
@@ -1902,7 +2147,7 @@ class OAuthManager:
                     db=db,
                 )
 
-    async def _process_picture_url(self, picture_url: str, access_token: str = None) -> str:
+    async def _process_picture_url(self, picture_url: str, access_token: str = None) -> str | None:
         """Process a picture URL and return a base64 encoded data URL.
 
         Args:
@@ -1910,7 +2155,8 @@ class OAuthManager:
             access_token: Optional OAuth access token for authenticated requests
 
         Returns:
-            A data URL containing the base64 encoded picture, or "/user.png" if processing fails
+            A data URL containing the base64 encoded picture, "/user.png" if there is no picture,
+            or None if fetching it fails
         """
         if not picture_url:
             return '/user.png'
@@ -1918,37 +2164,36 @@ class OAuthManager:
         try:
             await asyncio.to_thread(validate_url, picture_url)
 
-            get_kwargs = {}
+            headers = {'Accept-Encoding': 'identity'}
             if access_token:
-                get_kwargs['headers'] = {
-                    'Authorization': f'Bearer {access_token}',
-                }
+                headers['Authorization'] = f'Bearer {access_token}'
             # get_ssrf_safe_session pins the connect-time IP (defeats DNS rebinding); allow_redirects=False keeps validate_url's vet authoritative.
             async with get_ssrf_safe_session() as session:
                 async with session.get(
                     picture_url,
-                    **get_kwargs,
+                    headers=headers,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                     allow_redirects=AIOHTTP_CLIENT_ALLOW_REDIRECTS,
                 ) as resp:
                     if resp.ok:
+                        assert_identity_encoding(resp.headers.getall('Content-Encoding', ()))
                         upstream_mime = (resp.headers.get('Content-Type', '') or '').split(';', 1)[0].strip().lower()
                         picture = await resp.read()
                         base64_encoded_picture = base64.b64encode(picture).decode('utf-8')
                         try:
-                            return validate_profile_image_url(f'data:{upstream_mime};base64,{base64_encoded_picture}')
+                            return validate_image_url(f'data:{upstream_mime};base64,{base64_encoded_picture}')
                         except ValueError:
                             log.warning(
                                 f'Rejected OAuth profile picture from {picture_url}: '
                                 f'MIME {upstream_mime!r} is not allowed'
                             )
-                            return '/user.png'
+                            return None
                     else:
                         log.warning(f'Failed to fetch profile picture from {picture_url}')
-                        return '/user.png'
+                        return None
         except Exception as e:
             log.error(f"Error processing profile picture '{picture_url}': {e}")
-            return '/user.png'
+            return None
 
     async def handle_login(self, request, provider):
         auth_config = await get_oauth_runtime_config()
@@ -2011,7 +2256,7 @@ class OAuthManager:
                         detailed_error,
                         exc_info=True,
                     )
-                    raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                    raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
             except Exception as e:
                 detailed_error = _build_oauth_callback_error_message(e)
                 log.warning(
@@ -2020,7 +2265,7 @@ class OAuthManager:
                     detailed_error,
                     exc_info=True,
                 )
-                raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
 
             # Try to get userinfo from the token first, some providers include it there
             user_data: UserInfo = token.get('userinfo')
@@ -2042,8 +2287,8 @@ class OAuthManager:
             if provider == 'feishu' and isinstance(user_data, dict) and 'data' in user_data:
                 user_data = user_data['data']
             if not user_data:
-                log.warning(f'OAuth callback failed, user data is missing: {token}')
-                raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                log.warning('OAuth callback failed for provider %s, user data is missing', provider)
+                raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
 
             # Extract the "sub" claim, using custom claim if configured
             if auth_config.OAUTH_SUB_CLAIM:
@@ -2053,7 +2298,7 @@ class OAuthManager:
                 sub = user_data.get(OAUTH_PROVIDERS[provider].get('sub_claim', 'sub'))
             if not sub:
                 log.warning(f'OAuth callback failed, sub is missing: {user_data}')
-                raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
             sub = str(sub)
 
             oauth_data = {}
@@ -2088,18 +2333,18 @@ class OAuthManager:
                                         email = primary_email
                                     else:
                                         log.warning('No primary email found in GitHub response')
-                                        raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                                        raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
                                 else:
                                     log.warning('Failed to fetch GitHub email')
-                                    raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                                    raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
                     except Exception as e:
                         log.warning(f'Error fetching GitHub email: {e}')
-                        raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                        raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
                 elif ENABLE_OAUTH_EMAIL_FALLBACK:
                     email = f'{provider}@{sub}.local'
                 else:
                     log.warning(f'OAuth callback failed, email is missing: {user_data}')
-                    raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                    raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
 
             email = email.lower()
             # If allowed domains are configured, check if the email domain is in the list
@@ -2108,7 +2353,7 @@ class OAuthManager:
                 and email.split('@')[-1] not in auth_config.OAUTH_ALLOWED_DOMAINS
             ):
                 log.warning(f'OAuth callback failed, e-mail domain is not in the list of allowed domains: {user_data}')
-                raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                raise HTTPException(400, detail=ERROR_MESSAGES.OAUTH_LOGIN_FAILED)
 
             # Check if the user exists
             user = await Users.get_user_by_oauth_sub(provider, sub, db=db)
@@ -2179,7 +2424,7 @@ class OAuthManager:
                         processed_picture_url = await self._process_picture_url(
                             new_picture_url, token.get('access_token')
                         )
-                        if processed_picture_url != user.profile_image_url:
+                        if processed_picture_url and processed_picture_url != user.profile_image_url:
                             updated_user = await Users.update_user_profile_image_url_by_id(
                                 user.id, processed_picture_url, db=db
                             )
@@ -2211,7 +2456,9 @@ class OAuthManager:
                             picture_claim,
                             OAUTH_PROVIDERS[provider].get('picture_url', ''),
                         )
-                        picture_url = await self._process_picture_url(picture_url, token.get('access_token'))
+                        picture_url = (
+                            await self._process_picture_url(picture_url, token.get('access_token')) or '/user.png'
+                        )
                     else:
                         picture_url = '/user.png'
                     username_claim = auth_config.OAUTH_USERNAME_CLAIM
@@ -2262,6 +2509,7 @@ class OAuthManager:
                         detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
                     )
 
+<<<<<<< HEAD
             jwt_token = create_token(
                 data={'id': user.id},
                 expires_delta=parse_duration(auth_config.JWT_EXPIRES_IN),
@@ -2269,6 +2517,9 @@ class OAuthManager:
             # Admins are exempt: their group memberships are managed manually, so an IdP's
             # group claims must not silently strip a configured admin's group access.
             if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT and user.role != 'admin':
+=======
+            if auth_config.ENABLE_OAUTH_GROUP_MANAGEMENT:
+>>>>>>> v0.14.0
                 await self.update_user_groups(
                     request=request,
                     user=user,
@@ -2301,37 +2552,7 @@ class OAuthManager:
         expires_delta = parse_duration(auth_config.JWT_EXPIRES_IN)
         cookie_max_age = int(expires_delta.total_seconds()) if expires_delta else None
 
-        # Set the cookie token
-        # Redirect back to the frontend with the JWT token
-        response.set_cookie(
-            key='token',
-            value=jwt_token,
-            httponly=False,  # Required for frontend access
-            samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
-            secure=WEBUI_AUTH_COOKIE_SECURE,
-            **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
-        )
-
-        await publish_event(
-            request,
-            EVENTS.AUTH_LOGIN,
-            actor=user,
-            subject_id=user.id,
-            subject_type='user',
-            source='oauth',
-            data={'auth_method': 'oauth', 'provider': provider},
-        )
-
-        # Legacy cookies for compatibility with older frontend versions
-        if ENABLE_OAUTH_ID_TOKEN_COOKIE:
-            response.set_cookie(
-                key='oauth_id_token',
-                value=token.get('id_token'),
-                httponly=True,
-                samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
-                secure=WEBUI_AUTH_COOKIE_SECURE,
-                **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
-            )
+        session = None
 
         try:
             _normalize_token_expiry(token)
@@ -2341,12 +2562,18 @@ class OAuthManager:
             sessions = await OAuthSessions.get_sessions_by_user_id(user.id, db=db)
             provider_sessions = sorted(
                 [session for session in sessions if session.provider == provider],
-                key=lambda session: session.created_at,
+                key=lambda session: session.updated_at,
                 reverse=True,
             )
             # Keep the newest sessions up to the limit, prune the rest
             if len(provider_sessions) >= OAUTH_MAX_SESSIONS_PER_USER:
                 for old_session in provider_sessions[OAUTH_MAX_SESSIONS_PER_USER - 1 :]:
+                    log.warning(
+                        'Session limit reached for user %s, provider %s, deleting session %s',
+                        user.id,
+                        provider,
+                        old_session.id,
+                    )
                     await OAuthSessions.delete_session_by_id(old_session.id, db=db)
 
             session = await OAuthSessions.create_session(
@@ -2356,21 +2583,58 @@ class OAuthManager:
                 db=db,
             )
 
+        except Exception as e:
+            log.error(f'Failed to store OAuth session server-side: {e}')
+
+        from open_webui.routers.mfa import CHALLENGE_COOKIE
+        from open_webui.utils.auth import create_signin_response
+
+        result = await create_signin_response(
+            request, user, db=db, source='oauth', oauth_session_id=session.id if session else None, provider=provider
+        )
+        response.headers['Cache-Control'] = 'no-store'
+        if result.get('next_step'):
+            response.delete_cookie('token')
+            if result['next_step'] == 'pending':
+                response.headers['location'] = f'{redirect_url}?pending=1'
+            else:
+                response.set_cookie(
+                    CHALLENGE_COOKIE,
+                    result['challenge_token'],
+                    max_age=300,
+                    httponly=True,
+                    path='/api/v1/auths/mfa',
+                    secure=WEBUI_AUTH_COOKIE_SECURE,
+                    samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
+                )
+                response.headers['location'] = f'{redirect_url}?mfa=1'
+        else:
+            response.set_cookie(
+                'token',
+                result['token'],
+                httponly=False,
+                samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
+                secure=WEBUI_AUTH_COOKIE_SECURE,
+                **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
+            )
             if session:
                 response.set_cookie(
-                    key='oauth_session_id',
-                    value=session.id,
+                    'oauth_session_id',
+                    session.id,
                     httponly=True,
                     samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
                     secure=WEBUI_AUTH_COOKIE_SECURE,
                     **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
                 )
-
-                log.info('Stored OAuth session server-side for user %s, provider %s', user.id, provider)
-            else:
-                log.warning(f'Failed to create OAuth session for user {user.id}, provider {provider}')
-        except Exception as e:
-            log.error(f'Failed to store OAuth session server-side: {e}')
+            if ENABLE_OAUTH_ID_TOKEN_COOKIE and token.get('id_token'):
+                response.set_cookie(
+                    'oauth_id_token',
+                    token['id_token'],
+                    httponly=True,
+                    samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
+                    secure=WEBUI_AUTH_COOKIE_SECURE,
+                    **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
+                )
 
         return response
 
@@ -2542,6 +2806,12 @@ class OAuthManager:
         for user in users_to_logout:
             sessions = await OAuthSessions.get_sessions_by_user_id(user.id, db=db)
             for oauth_session in sessions:
+                log.warning(
+                    'Back-channel logout: user %s, provider %s, deleting session %s',
+                    user.id,
+                    oauth_session.provider,
+                    oauth_session.id,
+                )
                 await OAuthSessions.delete_session_by_id(oauth_session.id, db=db)
 
             if redis:

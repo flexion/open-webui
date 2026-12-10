@@ -6,9 +6,9 @@
 
 	/** CSS classes for the sub-content container */
 	export let contentClass =
-		'select-none rounded-2xl p-1 z-50 bg-white dark:bg-gray-850 dark:text-white shadow-lg border border-gray-100 dark:border-gray-800';
+		'select-none rounded-2xl p-1 z-50 bg-base-0 dark:bg-base-850 dark:text-base-0 shadow-lg border border-base-100 dark:border-base-800';
 
-	/** Max width in px, enforced at the component level */
+	/** Max width at the default 16px root size; scales with the interface. */
 	export let maxWidth = 200;
 
 	/** Side offset from the trigger in px (visual gap, bridged by invisible padding) */
@@ -18,8 +18,10 @@
 	let triggerEl: HTMLElement | null = null;
 	let contentEl: HTMLElement | null = null;
 
-	function trigger(node: HTMLElement) {
+	function trigger(node: HTMLElement, expanded: boolean) {
 		triggerEl = (node.firstElementChild as HTMLElement | null) || node;
+		triggerEl.setAttribute('aria-haspopup', 'menu');
+		triggerEl.setAttribute('aria-expanded', String(expanded));
 
 		async function handleClick(event: MouseEvent) {
 			event.preventDefault();
@@ -27,7 +29,14 @@
 		}
 
 		async function handleKeydown(event: KeyboardEvent) {
-			if (!['Enter', ' ', 'ArrowRight'].includes(event.key)) return;
+			if (
+				![
+					'Enter',
+					' ',
+					document.documentElement.dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight'
+				].includes(event.key)
+			)
+				return;
 
 			event.preventDefault();
 			await openSub(true);
@@ -37,6 +46,9 @@
 		node.addEventListener('keydown', handleKeydown);
 
 		return {
+			update(expanded: boolean) {
+				triggerEl?.setAttribute('aria-expanded', String(expanded));
+			},
 			destroy() {
 				node.removeEventListener('click', handleClick);
 				node.removeEventListener('keydown', handleKeydown);
@@ -61,7 +73,7 @@
 		if (parentContainer && innerContent) {
 			const parentWidth = parentContainer.offsetWidth;
 			if (parentWidth > 0) {
-				innerContent.style.minWidth = `${parentWidth}px`;
+				innerContent.style.minWidth = `min(${parentWidth}px, ${maxWidth / 16}rem)`;
 			}
 		}
 
@@ -69,14 +81,22 @@
 		const contentWidth = innerContent?.offsetWidth || 200;
 		const rightSpace = window.innerWidth - rect.right;
 
-		if (rightSpace >= contentWidth + sideOffset) {
+		// Submenus open toward the inline end: right in LTR, left in RTL when it fits.
+		const fitsRight = rightSpace >= contentWidth + sideOffset;
+		const fitsLeft = rect.left >= contentWidth + sideOffset;
+		if (document.documentElement.dir === 'rtl' ? fitsRight && !fitsLeft : fitsRight) {
 			// Open to the right: position flush with trigger, bridge gap with left padding
 			contentEl.style.left = `${rect.right}px`;
 			contentEl.style.right = 'auto';
 			contentEl.style.paddingLeft = `${sideOffset}px`;
 		} else {
 			// Open to the left: position flush with trigger, bridge gap with right padding
-			contentEl.style.right = `${window.innerWidth - rect.left}px`;
+			// Neither side fits on narrow screens: overlap the menu to stay on screen
+			const right = Math.min(
+				window.innerWidth - rect.left,
+				window.innerWidth - contentWidth - sideOffset - 16
+			);
+			contentEl.style.right = `${right}px`;
 			contentEl.style.left = 'auto';
 			contentEl.style.paddingRight = `${sideOffset}px`;
 		}
@@ -98,6 +118,12 @@
 		contentEl.style.top = `${top}px`;
 	}
 
+	function markMenuItems() {
+		contentEl
+			?.querySelectorAll('button:not([role]), a[href]:not([role])')
+			.forEach((item) => item.setAttribute('role', 'menuitem'));
+	}
+
 	async function openSub(focus = false) {
 		open = true;
 		await tick();
@@ -105,8 +131,12 @@
 		// Re-position after transition starts rendering real dimensions
 		setTimeout(positionContent, 50);
 
+		markMenuItems();
+
 		if (focus) {
-			contentEl?.focus();
+			(
+				contentEl?.querySelector<HTMLElement>('[role^="menuitem"]:not([disabled])') ?? contentEl
+			)?.focus();
 		}
 	}
 
@@ -114,8 +144,32 @@
 		await openSub();
 	}
 
+	const isTextField = (element: EventTarget | null) =>
+		element instanceof HTMLElement && element.matches('input, textarea, [contenteditable="true"]');
+
 	function handleContentKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Escape') return;
+		const closeKey = document.documentElement.dir === 'rtl' ? 'ArrowRight' : 'ArrowLeft';
+		if ([closeKey, 'Home', 'End'].includes(event.key) && isTextField(event.target)) return;
+
+		if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) && contentEl) {
+			const items = [
+				...contentEl.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])')
+			].filter((item) => item.getClientRects().length > 0);
+			const index = items.indexOf(event.target as HTMLElement);
+			const nextIndex =
+				event.key === 'Home'
+					? 0
+					: event.key === 'End'
+						? items.length - 1
+						: (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+
+			event.preventDefault();
+			event.stopPropagation();
+			items[nextIndex]?.focus();
+			return;
+		}
+
+		if (event.key !== 'Escape' && event.key !== closeKey) return;
 
 		event.stopPropagation();
 		open = false;
@@ -128,6 +182,7 @@
 		// Don't close if moving to the sub-content (including its bridge padding)
 		if (relatedTarget && contentEl?.contains(relatedTarget)) return;
 		if (relatedTarget && triggerEl?.contains(relatedTarget)) return;
+		if (contentEl?.contains(document.activeElement) && isTextField(document.activeElement)) return;
 		open = false;
 	}
 
@@ -136,13 +191,19 @@
 
 		if (relatedTarget && triggerEl?.contains(relatedTarget)) return;
 		if (relatedTarget && contentEl?.contains(relatedTarget)) return;
+		if (contentEl?.contains(document.activeElement) && isTextField(document.activeElement)) return;
 		open = false;
 	}
 
 	function portal(node: HTMLElement) {
 		document.body.appendChild(node);
+
+		const mutationObserver = new MutationObserver(markMenuItems);
+		mutationObserver.observe(node, { childList: true, subtree: true });
+
 		return {
 			destroy() {
+				mutationObserver.disconnect();
 				if (node.parentNode) {
 					node.parentNode.removeChild(node);
 				}
@@ -155,10 +216,10 @@
 
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <div
-	use:trigger
+	use:trigger={open}
 	class="w-full {($settings?.highContrastMode ?? false)
-		? '[&>button:hover]:bg-gray-200! dark:[&>button:hover]:bg-gray-800!'
-		: '[&>button:hover]:bg-gray-50/60 dark:[&>button:hover]:bg-gray-800/60'}"
+		? '[&>button:hover]:bg-base-200! dark:[&>button:hover]:bg-base-800!'
+		: '[&>button:hover]:bg-base-50/60 dark:[&>button:hover]:bg-base-800/60'}"
 	on:mouseenter={handleMouseEnter}
 	on:mouseleave={handleMouseLeave}
 >
@@ -171,6 +232,7 @@
 	<div
 		use:portal
 		bind:this={contentEl}
+		class="no-drag-region"
 		role="menu"
 		tabindex="-1"
 		on:mouseleave={handleContentMouseLeave}
@@ -178,7 +240,7 @@
 	>
 		<!-- Inner content: visual styles and transition -->
 		<div transition:flyAndScale>
-			<DropdownMenu className={contentClass} style="max-width: {maxWidth}px;">
+			<DropdownMenu className={contentClass} style="max-width: {maxWidth / 16}rem;">
 				<slot />
 			</DropdownMenu>
 		</div>
