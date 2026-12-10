@@ -60,6 +60,13 @@ def test_allow_list_keeps_gateway_metadata_and_allow_list_order():
     assert result['data'][1]['context_length'] == 1000
 
 
+def test_allow_list_applies_display_names_without_mutating_the_fetched_list():
+    fetched = {'data': [{'id': 'a', 'name': 'Us.vendor A 1 0'}, {'id': 'b', 'name': 'Model B'}]}
+    result = curate_model_list(fetched, ['a', 'b', 'z'], 0, {'a': 'Model A 1.0', 'z': 'Zed'})
+    assert [m['name'] for m in result['data']] == ['Model A 1.0', 'Model B', 'Zed']
+    assert fetched['data'][0]['name'] == 'Us.vendor A 1 0'
+
+
 def test_allow_list_falls_back_to_bare_entries():
     # id the gateway did not return, and an unreachable gateway (None)
     partial = curate_model_list({'data': [{'id': 'a', 'name': 'Model A'}]}, ['a', 'z'], 2)

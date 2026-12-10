@@ -187,13 +187,17 @@ def get_model_management_root_url(url: str, provider: str) -> str:
     return root_url
 
 
-def curate_model_list(fetched, model_ids: list, idx: int) -> dict:
-    """Restrict a fetched model list to model_ids, in model_ids order (Flexion allow-list)."""
+def curate_model_list(fetched, model_ids: list, idx: int, model_names: dict | None = None) -> dict:
+    """Restrict a fetched model list to model_ids, in model_ids order (Flexion allow-list).
+
+    model_names optionally maps an id to the display name the picker shows.
+    """
     data = fetched.get('data', []) if isinstance(fetched, dict) else (fetched or [])
     by_id = {m['id']: m for m in data if isinstance(m, dict) and m.get('id')}
-    return {
-        'object': 'list',
-        'data': [
+    names = model_names if isinstance(model_names, dict) else {}
+    curated = []
+    for model_id in model_ids:
+        model = dict(
             by_id.get(model_id)
             or {
                 'id': model_id,
@@ -202,18 +206,20 @@ def curate_model_list(fetched, model_ids: list, idx: int) -> dict:
                 'openai': {'id': model_id},
                 'urlIdx': idx,
             }
-            for model_id in model_ids
-        ],
-    }
+        )
+        if names.get(model_id):
+            model['name'] = names[model_id]
+        curated.append(model)
+    return {'object': 'list', 'data': curated}
 
 
-async def _allow_listed_models(fetch, model_ids: list, idx: int) -> dict:
+async def _allow_listed_models(fetch, model_ids: list, idx: int, model_names: dict | None = None) -> dict:
     try:
         fetched = await fetch
     except Exception as e:
         log.warning('Allow-listed connection %s: model fetch failed, using bare ids: %s', idx, e)
         fetched = None
-    return curate_model_list(fetched, model_ids, idx)
+    return curate_model_list(fetched, model_ids, idx, model_names)
 
 
 def get_provider_model_loaded_state(model: dict, provider: str, manual_model_ids: bool = False) -> bool | None:
@@ -702,6 +708,7 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
                                 get_models_request(request, url, api_keys[idx], user=user, config=api_config),
                                 model_ids,
                                 idx,
+                                api_config.get('model_names'),
                             )
                         )
                     )
