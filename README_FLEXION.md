@@ -14,7 +14,7 @@ into the FlexChat image. Infrastructure lives in
 | Item | Value |
 |---|---|
 | Production URL | `https://chat.cloud.flexion.us` (dev: `https://dev.chat.cloud.flexion.us`) |
-| Upstream base of `flex` | `v0.11.3` (a `v0.14.0` merge is in review; see [Keeping up with upstream](#keeping-up-with-upstream)) |
+| Upstream base of `flex` | `v0.14.0` (once the sync stack #37, #39, #36, #40 has merged; see [Keeping up with upstream](#keeping-up-with-upstream)) |
 | LLM gateway | `https://llm.cloud.flexion.us/v1` (prod), `https://dev.llm.cloud.flexion.us/v1` (dev) |
 
 ## Architecture
@@ -206,13 +206,12 @@ plus what matters locally. Secrets are injected from Secrets Manager, never as p
 **About the variable names.** Upstream v0.14 renamed the retrieval and task-model
 variables: `RAG_EMBEDDING_*` → `EMBEDDING_*`, `RAG_OPENAI_API_*` → `EMBEDDING_OPENAI_API_*`,
 `TASK_MODEL*` → `SYSTEM_MODEL*`, `RAG_TOP_K` → `RETRIEVAL_TOP_K`, and so on. v0.14 still reads
-the old names as fallbacks, so existing deployments keep working. While `flex` is on
-v0.11.3 **only the legacy names are read**; prefer the new names once the v0.14 merge
-lands, and set only one of each pair.
+the old names as fallbacks, so existing deployments keep working. Prefer the new names
+and set only one of each pair. (On `flex` versions before v0.14 only the legacy names are read.)
 
 ## Flexion customizations
 
-Everything `flex` changes relative to its upstream base (`git diff v0.11.3 origin/flex --stat`).
+Everything `flex` changes relative to its upstream base (`git diff v0.14.0 origin/flex --stat`).
 These must survive every upstream sync; `scripts/upstream-sync.sh verify` checks that
 mechanically (see below).
 
@@ -221,10 +220,10 @@ mechanically (see below).
 | File | What it does |
 |---|---|
 | `backend/open_webui/utils/oauth.py` | **Google Groups OAuth.** When the provider is Google and `GOOGLE_OAUTH_SCOPE` includes `cloud-identity.groups.readonly`, `get_user_role` fetches the user's transitive *security* groups from the Cloud Identity API and uses them as roles against `OAUTH_ALLOWED_ROLES` / `OAUTH_ADMIN_ROLES`. Docs: [`docs/oauth-google-groups.md`](docs/oauth-google-groups.md). |
-| `backend/open_webui/utils/oauth.py` (fail-closed) | **In progress** (branch `fix/oauth-google-groups-fail-closed`, not yet on `flex`): when Google is the provider and role management is on, an empty or failed groups lookup must deny sign-in (403) instead of falling back to the ID-token claims. Today it falls back. |
+| `backend/open_webui/utils/oauth.py` (fail-closed) | When Google is the provider, the Cloud Identity scope is set and role management is on, an empty or failed groups lookup denies sign-in (403, `GoogleGroupsFetchError` for a failed lookup) instead of falling back to the ID-token claims. `OAUTH_ALLOWED_ROLES='*'` still admits everyone, and the token-exchange path (`token_claims`) is unchanged. |
 | `backend/open_webui/test/test_oauth_google_groups.py` | Tests for the above. |
 | `backend/open_webui/routers/models.py` | **Provider icons by model ID.** `get_model_profile_image` serves a provider logo from `static/static/providers/` based on the model ID (strips region prefixes like `us.`, applies aliases like `gpt-` → OpenAI), configured by `providers.json`. |
-| `backend/open_webui/routers/tasks.py`, `utils/task.py`, `constants.py` | **Model Helper backend.** `POST /api/v1/tasks/model_recommendation/completions` asks the task/system model to recommend 1-3 models for a described task (`TASKS.MODEL_RECOMMENDATION`, `model_recommendation_template()`). |
+| `backend/open_webui/routers/system_model.py`, `utils/task.py`, `constants.py` | **Model Helper backend.** `POST /api/v1/system_model/model_recommendation/completions` asks the system model to recommend 1-3 models for a described task (`TASKS.MODEL_RECOMMENDATION`, `model_recommendation_template()`). v0.14 turned `routers/tasks.py` into the task-management feature and moved the generation endpoints to `system_model.py`; `tasks.py` is upstream's (listed in `.github/upstream-sync-accept-upstream.txt`). |
 | `backend/open_webui/migrations/versions/flex0001_dup_email_repair.py` | **Fork-owned Alembic migration** (#35). Merges duplicate `user` rows that share a case-folded email onto one keeper, so upstream's unique-email index can build. A no-op on a clean DB; a restore guard for pre-2026-09-03 backups. Tested in `test/migrations/test_flex0001_dup_email_repair.py`. |
 | `backend/open_webui/migrations/versions/3c9b0ca343fd_add_knowledge_directory_table.py` | `down_revision` re-pointed to `flex0001_dup_email_repair` so the graph has one head. **Do not restore upstream's value during a sync** (two heads = boot crash loop). |
 
@@ -232,7 +231,7 @@ mechanically (see below).
 
 | File | What it does |
 |---|---|
-| `src/lib/components/chat/ModelHelperModal.svelte`, `src/lib/apis/index.ts` (`generateModelRecommendation`) | **Model Helper UI.** Note: the button that opened the modal lived in `Navbar.svelte` and was lost in an earlier sync; the component is currently not mounted anywhere. Restore the button or delete the feature. |
+| `src/lib/components/chat/ModelHelperModal.svelte`, `src/lib/apis/index.ts` (`generateModelRecommendation`) | **Model Helper UI.** The Navbar button that opens the modal (`Navbar.svelte`) was lost in the v0.11.3 sync and is restored by the v0.14.0 sync; it is guarded by an enforced marker in `.github/upstream-sync-flex-markers.txt`. |
 | `src/lib/components/chat/Placeholder.svelte` | "Welcome To FlexChat" heading on the new-chat screen. |
 | `static/static/providers/` | Provider logos plus `providers.json` (icon map, region prefixes, model-prefix aliases). |
 
@@ -242,7 +241,8 @@ mechanically (see below).
 |---|---|
 | `Dockerfile` | `NODE_OPTIONS=--max-old-space-size=8192` for the Vite build (4096 OOM'd); strips IPv6 CIDR entries from `no_proxy`/`NO_PROXY` before `pip install` (OrbStack injects ranges httpx can't parse). |
 | `.github/workflows/publish-flex-image.yml` | Manual workflow that builds `flex` on an ARM runner and pushes `open-webui-<env>:<version>` to ECR. |
-| `.github/workflows/upstream-sync.yml` | The old rebase-based sync. **Disabled** in GitHub (it silently dropped Flexion features); superseded by `scripts/upstream-sync.sh`. |
+| `.github/workflows/upstream-sync.yml`, `upstream-sync-verify.yml` | The merge-based sync (1st and 15th of each month, or manual) runs `scripts/upstream-sync.sh merge` + `verify` and opens a PR into `flex` (draft unless clean). Upstream Sync Verify re-runs the self-test and `verify` on every push to an `upstream-sync/*` PR. This replaced the old rebase-based sync, which silently dropped Flexion features. |
+| `scripts/upstream-sync.sh`, `scripts/test-upstream-sync.sh`, `.github/upstream-sync-accept-upstream.txt`, `.github/upstream-sync-flex-markers.txt` | The sync tooling: the script, its throwaway-repo self-test, the accept-upstream list and the Flexion feature markers (see below). |
 | `.github/workflows/*.disabled` | Upstream workflows (Docker Hub/GHCR publish, PyPI release, formatting) switched off for the fork. |
 | `functions/` | Reference copies of Open WebUI functions installed through Admin → Functions (not loaded automatically): `actions/transcribe-audio.py`, `filters/cameron-walls-transcription.py`, `pipes/advising-agent-answers.py`, and two Gemini pipes (`pipes/gemini.pipe.py`, `pipes/maintained-gemini-pipe.py`) that are being retired in favour of Gemini through Bifrost. |
 | `docs/oauth-google-groups.md`, `README_FLEXION.md` | Fork docs. |
@@ -251,10 +251,10 @@ mechanically (see below).
 
 ## Keeping up with upstream
 
-`flex` tracks upstream release tags by **merging** them (never rebasing). The tooling is
-`scripts/upstream-sync.sh`, introduced in PR #36 (`design/upstream-sync-v2`); until that
-PR merges, take the script from that branch:
-`git show origin/design/upstream-sync-v2:scripts/upstream-sync.sh > /tmp/upstream-sync.sh`.
+`flex` tracks upstream release tags by **merging** them (never rebasing or squashing a sync
+PR: merge it with *Create a merge commit* so the release tag stays a real ancestor). The
+tooling is `scripts/upstream-sync.sh` (PR #36). `flex` owns `.github/workflows/` in full; a sync
+never takes upstream's versions of those files.
 
 ```bash
 git remote add upstream https://github.com/open-webui/open-webui.git   # once
@@ -280,7 +280,19 @@ base, it fails if the path was deleted, or if the merge result is byte-identical
 upstream's version at the new tag (the signature of a silently dropped change). When
 taking upstream's version is genuinely right (lock files; a change upstream now ships
 natively), add the path to `.github/upstream-sync-accept-upstream.txt` **with a reason**,
-in the same PR.
+in the same PR. `verify` also fails on a Flexion-deleted file the merge brings back
+(`RESURRECTED`), follows upstream renames, rejects committed conflict markers and any
+change to `.github/workflows/`, and reads the target tag and `flex` tip from trailers on the
+merge commit.
+
+For what the byte-identity rule cannot see (a file that kept only part of its Flexion change,
+or a feature an earlier sync already lost), `.github/upstream-sync-flex-markers.txt` lists
+`path<TAB>literal` pairs, one per user-visible Flexion feature; `verify` fails if a literal is
+missing. An optional `pending: <note>` field makes a marker warn-only while a feature is being
+restored; drop it in the PR that restores the feature. Add a marker with each new Flexion
+feature. Try a list without committing it with `UPSTREAM_SYNC_MARKERS_FILE=/path/to/list`.
+`bash scripts/test-upstream-sync.sh` self-tests `merge` and `verify` in throwaway repos; run it after
+changing the script.
 
 Then:
 
@@ -295,6 +307,11 @@ Then:
    image tag in flexion-open-webui-infra. Merging to that repo's `main` deploys to prod.
 
 The rebase runbook that used to live here is obsolete; do not rebase `flex`.
+
+Stacked sync branches: when a sync branch sits on top of other unmerged PRs, `verify` picks the
+nearest merge commit carrying an `Upstream-Sync-Target` trailer, which can be an older sync's.
+Run it after the lower PRs have merged into `flex` (or against the newest merge commit)
+so it checks what you intend.
 
 ## Ownership
 
