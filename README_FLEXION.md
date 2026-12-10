@@ -1,369 +1,333 @@
 # FlexChat - Flexion's Open WebUI Fork
 
-FlexChat is Flexion's customized deployment of [Open WebUI](https://github.com/open-webui/open-webui), rebranded and configured to integrate with AWS Bedrock via the [Flexion Bedrock Access Gateway](https://github.com/flexion/bedrock-access-gateway).
+FlexChat is Flexion's deployment of [Open WebUI](https://github.com/open-webui/open-webui).
+This repository (`flexion/open-webui`) is the fork; the `flex` branch is what gets built
+into the FlexChat image. Infrastructure lives in
+[flexion/flexion-open-webui-infra](https://github.com/flexion/flexion-open-webui-infra)
+(AWS CDK, ECS Fargate) and the LLM gateway in
+[flexion/flexion-bifrost-infra](https://github.com/flexion/flexion-bifrost-infra).
 
-## Branch Strategy
+> **The Bedrock Access Gateway is retired.** FlexChat no longer talks to
+> `flexion/bedrock-access-gateway` (archived). All model traffic, chat and
+> embeddings, goes through the **Bifrost** LLM gateway's OpenAI-compatible API.
 
-| Branch | Purpose |
-|--------|---------|
-| `flex` | **Flexion customizations** - Contains all Flexion-specific branding, configurations, and features. This is the primary branch for Flexion development. |
-| `main` | Mirrors the upstream Open WebUI `main` branch. Used for tracking upstream releases. |
-| `dev` | Mirrors the upstream Open WebUI `dev` branch. Used for tracking upstream development. |
+| Item | Value |
+|---|---|
+| Production URL | `https://chat.cloud.flexion.us` (dev: `https://dev.chat.cloud.flexion.us`) |
+| Upstream base of `flex` | `v0.11.3` (a `v0.14.0` merge is in review; see [Keeping up with upstream](#keeping-up-with-upstream)) |
+| LLM gateway | `https://llm.cloud.flexion.us/v1` (prod), `https://dev.llm.cloud.flexion.us/v1` (dev) |
 
-### Keeping Up with Upstream
+## Architecture
 
-FlexChat tracks upstream [open-webui/open-webui](https://github.com/open-webui/open-webui). The `flex` branch is rebased onto upstream releases to incorporate new features and fixes while preserving Flexion customizations.
-
-#### One-Time Setup
-
-```bash
-# Add upstream remote (if not already configured)
-git remote add upstream https://github.com/open-webui/open-webui.git
-
-# Verify remotes
-git remote -v
-# origin    git@github.com:flexion/open-webui (fetch)
-# upstream  https://github.com/open-webui/open-webui.git (fetch)
+```
+  Browser (Google Workspace SSO)
+        │ HTTPS
+        ▼
+┌────────────────────────────────────────┐
+│ flexion-open-webui-infra (AWS ECS)     │
+│  ALB :443 ─► Fargate task (ARM64,      │
+│              2 vCPU / 4 GiB, 1 task,   │
+│              UVICORN_WORKERS=4)        │
+│              FlexChat image from ECR   │
+│              /app/backend/data on EFS  │
+│              (SQLite webui.db + files) │
+└───────────────┬────────────────────────┘
+                │ OpenAI-compatible API, one shared Bifrost virtual key
+                │ + X-OpenWebUI-User-Email / X-OpenWebUI-Chat-Id headers
+                │   (ENABLE_FORWARD_USER_INFO_HEADERS=true)
+                ▼
+┌────────────────────────────────────────┐
+│ Bifrost gateway (flexion-bifrost-infra)│
+│  llm.cloud.flexion.us/v1               │
+│  virtual-key auth, budgets/rate limits,│
+│  per-user attribution via              │
+│  client.logging_headers                │
+└──────┬──────────────────────┬──────────┘
+       ▼                      ▼
+  AWS Bedrock             GCP Vertex AI
+  (Claude, Titan embed,   (Gemini, keyless
+   OpenAI via Mantle, …)   workload identity)
 ```
 
----
+Key points (verified against `cdk-infra/bin/cdk-infra.ts`,
+`cdk-infra/lib/constructs/open-webui-service.ts` and `.github/workflows/cdk-deploy.yml`
+in the infra repo, and `lib/bifrost-config.ts` in the Bifrost repo):
 
-#### How syncing works
+- **One connection.** `OPENAI_API_BASE_URL` is the Bifrost `/v1` endpoint and
+  `OPENAI_API_KEY` is a Bifrost virtual key (`sk-bf-…`, held in Secrets Manager).
+  Each environment has its own gateway and key (GitHub vars/secrets
+  `OPENAI_API_BASE_URL_{DEV,PROD}` / `OPENAI_API_KEY_{DEV,PROD}`).
+- **Per-user attribution.** All FlexChat traffic shares that one key, so
+  `ENABLE_FORWARD_USER_INFO_HEADERS=true` makes Open WebUI send
+  `X-OpenWebUI-User-*` and `X-OpenWebUI-Chat-Id` headers, and Bifrost records
+  `x-openwebui-user-email` / `x-openwebui-chat-id` in each log entry. Do **not** set
+  `FORWARD_USER_INFO_HEADER_JWT_SECRET`: it replaces those plain headers with a single
+  signed JWT header that Bifrost does not log.
+- **Model IDs are provider-prefixed** (Bifrost form), e.g. `bedrock/claude-haiku-5-5`
+  (the default `DEFAULT_MODELS`), `vertex/gemini-…`. Bifrost's curated catalog and
+  aliases decide what appears in the model list.
+- **Gemini is served by Bifrost through Vertex AI.** The Gemini pipe functions in
+  `functions/pipes/` and the infra's `GEMINI_API_KEY` / `GOOGLE_GEMINI_API_KEY` wiring
+  are legacy paths slated for retirement.
+- **Embeddings** go through the same gateway: `RAG_EMBEDDING_ENGINE=openai`,
+  `RAG_EMBEDDING_MODEL=bedrock/amazon.titan-embed-text-v2:0` (same Titan v2 model the old
+  gateway served, so existing vectors stay valid).
+- **Auth** is Google Workspace OAuth only (`ENABLE_LOGIN_FORM=false`), with access and
+  admin rights derived from Google Groups (see [Google Groups OAuth](#google-groups-oauth)).
+- **Migrations** do not run at boot in AWS (`ENABLE_DB_MIGRATIONS=false`); CD runs them
+  as a separate, gated ECS task before the service moves to the new image.
 
-`flex` takes upstream releases by **merging** the release tag. It is never rebased onto one.
-
-That single choice is the fix for the fork's worst recurring bug. The old rebase-based sync
-rewrote Flexion's commits one at a time; in CI `git rebase --continue` failed with no editor
-configured and the loop fell through to `git rebase --skip`, which dropped commits without a
-word. One sync kept 4 of flex's 17 commits. The rebase also had `--ours`/`--theirs` inverted —
-during a rebase `--ours` is the *upstream* side — so every "keep Flexion's version" rule kept
-upstream's instead. Two whole features (provider-icon-by-model-id and Google OAuth Groups)
-disappeared with no conflict and no error, and were caught only by someone reading the diff.
-
-A merge cannot do that. Flexion's commits keep their SHAs, the release tag becomes a real
-ancestor of `flex`, and every conflict is resolved once, in one merge commit, in the open.
-
-Three rules keep it that way:
-
-- **Never squash or rebase a sync PR.** Merge it with *Create a merge commit*. Squashing throws
-  away upstream's history, after which `git describe` can no longer tell which release `flex` is
-  on and the next sync re-resolves everything from scratch.
-- **`flex` owns `.github/workflows/` in full.** Upstream's workflow files live here renamed to
-  `*.disabled` so they cannot run on this fork, and a sync never takes upstream's versions of
-  them. That keeps the fork from re-activating upstream's release/publish jobs, and it means a
-  sync branch introduces no workflow-file change — which is what lets a plain `GITHUB_TOKEN`
-  push it.
-- **`scripts/upstream-sync.sh` is the whole mechanism.** CI runs exactly the two commands below,
-  so any failed CI sync is reproduced locally byte-for-byte.
-
-#### What `verify` actually checks
-
-`scripts/upstream-sync.sh verify` does not look for a list of things that ought to be present —
-a list like that only ever contains the drops someone already noticed. It derives the check
-instead. For every path Flexion touched relative to the release `flex` was previously on, the
-merge result must not be **missing** it and must not be **byte-identical to upstream's version
-at the new tag**. "Identical to upstream" is exactly what a silent drop looks like, and it is
-checkable without knowing what the change was.
-
-It also refuses any committed conflict marker, anywhere, unconditionally, and refuses any change
-to `.github/workflows/`.
-
-Deletions count too: a file Flexion deleted that the merge brings back fails (`RESURRECTED`).
-When upstream renames a file Flexion modified, `verify` follows the rename and checks the new
-path, so the move is neither a false "missing" nor a way for a reverted copy to slip through.
-
-The byte-identity rule cannot see a file that kept only *part* of its Flexion change, or a
-feature an earlier sync already lost (the Model Helper Navbar button disappeared in v0.11.3, so
-`flex` itself had nothing left to diff). As a backstop, `.github/upstream-sync-flex-markers.txt`
-lists `path<TAB>literal` pairs, one per user-visible Flexion feature; `verify` fails if any
-literal is missing from its file. A third field `pending: <note>` marks a feature that is still
-being restored: it only warns, and warns again once present so the flag gets removed. Add a
-marker when you add a Flexion feature; delete it in the same PR if the feature is removed on
-purpose. To try a marker list against an existing sync branch without committing it, set
-`UPSTREAM_SYNC_MARKERS_FILE=/path/to/list`.
-
-`bash scripts/test-upstream-sync.sh` exercises `merge` and `verify` against throwaway repos
-(pass, silent revert, partial drop, deletion, resurrection, rename, accept list, pending
-markers). Run it after changing the script; the verify workflow runs it first.
-
-When taking upstream's version genuinely *is* right — a lock file, or a Flexion change upstream
-has since implemented natively — add the path to `.github/upstream-sync-accept-upstream.txt`
-with a comment. That turns the decision into a small reviewable diff instead of an invisible
-revert.
-
-`verify` reads the target tag, the `flex` tip and the manual-review list from trailers on the
-merge commit, so it needs no arguments and behaves identically in CI and on a fresh clone.
-
-#### Option A — Automated Sync (Recommended)
-
-The **Upstream Sync** workflow runs on the 1st and 15th of each month (09:00 UTC) and can be run from
-**Actions → Upstream Sync → Run workflow** with an optional `target_tag`. When upstream has a
-`v*.*.*` release newer than the one `flex` is on, it:
-
-1. Cuts `upstream-sync/<tag>-YYYYMMDD-HHMMSS` from `flex` and runs `upstream-sync.sh merge <tag>`,
-   which resolves conflicts by rule:
-   - `functions/`, `static/static/providers/`, `docs/`, `README_FLEXION.md`, binaries → Flexion's
-     version (in a merge, `--ours` really is `flex`)
-   - `.github/workflows/` → `flex`'s version, in full
-   - lock files → upstream's, flagged for regeneration
-   - everything else → conflict markers committed as-is for a human
-2. Runs `upstream-sync.sh verify`, uploads the log and the `--remerge-diff` as a run artifact.
-3. Pushes the branch and opens a PR into `flex`.
-
-**The PR opens ready for review only if nothing needed manual resolution and `verify` passed.**
-Otherwise it opens as a **draft**, and CI never marks it ready on its own. Either way, `verify`
-proves nothing was silently dropped; it does not prove the result builds or that the resolutions
-are semantically right — run `npm run build` and `docker build .` before merging even a clean
-sync.
-
-**Finishing a sync that needed manual resolution:**
-
-```bash
-git fetch origin && git fetch upstream --tags --prune --force
-git switch upstream-sync/vX.Y.Z-...
-# resolve the files listed in the merge commit message, then commit
-scripts/upstream-sync.sh verify
-npm run build && docker build .
-```
-
-Then mark the PR ready. **Upstream Sync Verify** re-runs `verify` on every push to the PR, which
-is the only CI this fork has on a `flex`-targeted PR (`backend.yaml` and `frontend.yaml` only
-fire on `main`/`dev`). Merge with **Create a merge commit**, then publish to ECR via the
-**Publish flex image to ECR** workflow (`version=<tag> environment=dev`, then `prod`).
-
-**Token.** The workflow uses `GITHUB_TOKEN` by default. GitHub refuses a GitHub App token any
-push that creates or updates a file under `.github/workflows/`, and there is no `workflows`
-entry in a workflow's `permissions:` block to grant. This design sidesteps that by never
-changing that directory in a sync, and by keeping `main` mirrored to upstream before merging
-(the "Mirror main from upstream" step calls the `merge-upstream` API; **confirmed working via a
-manual "Sync fork" click on 2026-10-08**), so the upstream commits a sync merges already exist on
-this remote and the push carries no new workflow-touching commits. If a push is still rejected,
-the run says so and offers two fixes: click **Sync fork** on `main` and re-run, or add a
-`SYNC_TOKEN` secret — a GitHub App installation token, or a fine-grained PAT with *Contents:
-write*, *Pull requests: write*, *Workflows: write* — which the workflow uses automatically when
-present. A classic PAT with the `workflow` scope also works but needs an org owner to authorize
-it, which is what stalled the earlier `UPSTREAM_SYNC_TOKEN` attempt.
-
----
-
-#### Option B — Manual Sync
-
-Same script, same checks, your own push access. Use it when the workflow cannot finish.
-
-```bash
-git fetch origin
-git fetch upstream --tags --prune --force
-
-git switch -c upstream-sync/vX.Y.Z origin/flex
-scripts/upstream-sync.sh merge vX.Y.Z
-
-# resolve the files the merge commit lists, then commit
-scripts/upstream-sync.sh verify
-
-git push -u origin upstream-sync/vX.Y.Z
-gh pr create --draft --base flex --head upstream-sync/vX.Y.Z \
-  --title "chore: upstream-sync flex onto vX.Y.Z"
-# drop --draft if the merge needed no manual resolution and verify passed
-```
-
-Never force-push `flex`, and never rebase it onto a release.
-
----
-
-#### Flexion Customization Inventory
-
-Orientation only. `scripts/upstream-sync.sh verify` derives the real list from the history on
-every run, so this table does not need to be complete for a sync to be safe — but keep it
-roughly current anyway, because it is what tells a reviewer *what to click through* after a sync.
-
-| File | Purpose | Conflict Risk |
-|------|---------|---------------|
-| `backend/open_webui/utils/oauth.py` | Google Groups OAuth + admin exemption | High — upstream actively develops auth |
-| `backend/open_webui/routers/models.py` | Provider-icon-by-model-id attribution | High — dropped silently twice already |
-| `backend/open_webui/migrations/versions/3c9b0ca343fd_*.py` | `down_revision` chained onto `flex0001_dup_email_repair` | High — upstream owns this file; losing the edit gives Alembic two heads and a boot crash loop |
-| `Dockerfile` | Node heap bump, IPv6 `no_proxy` strip, `FileResponse` import | High — upstream edits it every release |
-| `backend/open_webui/constants.py` | `TASKS.MODEL_RECOMMENDATION` enum value | Low — append-only |
-| `backend/open_webui/routers/tasks.py` | `POST /model_recommendation/completions` endpoint | Medium — task routing may change |
-| `backend/open_webui/utils/task.py` | `model_recommendation_template()` utility | Low — append-only |
-| `src/lib/components/chat/Navbar.svelte` | Flexion navbar changes | Medium |
-| `src/lib/components/chat/Placeholder.svelte` | Flexion UI tweak | Low |
-| `src/lib/apis/index.ts` | Flexion API additions | Medium |
-| `src/lib/components/chat/ModelHelperModal.svelte` | Model selector UI (Flexion-unique) | None — Flexion-only file |
-| `functions/` (5 files) | Custom Flexion functions | None — Flexion-only directory |
-| `static/static/providers/` (17 files) | Provider icons + metadata | None — Flexion-only directory |
-| `README_FLEXION.md` | This file | None — Flexion-only file |
-| `docs/oauth-google-groups.md` | OAuth documentation | None — Flexion-only file |
-
-## Local Development Setup
+## Local development
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- AWS credentials configured (for Bedrock Access Gateway)
-- [Flexion Bedrock Access Gateway](https://github.com/flexion/bedrock-access-gateway) running locally (or live connection)
+- Python 3.11+ and Node 22 (same as upstream; see upstream's
+  [development docs](https://docs.openwebui.com/getting-started/advanced-topics/development))
+- A **Bifrost virtual key** for the dev gateway (see below), or a local Bifrost
+- Docker, only if you want to build the production image
 
-### Architecture Overview
+### Getting a Bifrost virtual key
 
-```
-┌─────────────────┐     ┌─────────────────────────┐     ┌─────────────────┐
-│                 │     │                         │     │                 │
-│    FlexChat     │────▶│  Bedrock Access Gateway │────▶│  AWS Bedrock    │
-│   (Port 3000)   │     │      (Port 8000)        │     │                 │
-│                 │     │                         │     │                 │
-└─────────────────┘     └─────────────────────────┘     └─────────────────┘
-```
+Use your own personal key; never reuse FlexChat's shared service key from Secrets Manager.
 
-FlexChat connects to the Bedrock Access Gateway (BAG) which provides an OpenAI-compatible API facade for Amazon Bedrock models.
+- **Flexcamp personal key.** The Bifrost key broker
+  (`https://dev.llm.cloud.flexion.us/broker`, `https://llm.cloud.flexion.us/broker`)
+  exchanges a Google Workspace ID token for a personal virtual key named
+  `flexcamp-<email>`. The broker only accepts ID tokens issued for the **Flexcamp**
+  OAuth client, so in practice you get your key through Flexcamp rather than by calling
+  the broker by hand. Contract: `docs/key-broker-api.md` in flexion-bifrost-infra.
+- **Integration key.** The broker also issues labelled per-person *integration keys*
+  (`POST /broker/v1/integration-keys`) that are independent of your managed key; useful
+  for a long-lived local FlexChat. Same Google ID-token requirement.
+- **Ask a Bifrost admin** to create a virtual key in the Bifrost admin UI
+  (Governance → Virtual Keys) if neither works for you.
 
-### Step 1: Start the Bedrock Access Gateway
+Broker-issued keys allow the `bedrock` and `vertex` providers. A key is a secret: keep
+it in your local `.env` only, never commit it.
 
-Before running FlexChat, you need the Bedrock Access Gateway running locally. See the [BAG README_FLEXION.md](https://github.com/flexion/bedrock-access-gateway/blob/main/README_FLEXION.md) for detailed setup instructions.
-
-Quick start for BAG:
-
-```bash
-# Clone the Bedrock Access Gateway repo
-git clone https://github.com/flexion/bedrock-access-gateway.git
-cd bedrock-access-gateway
-
-# Set up virtual environment
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r src/requirements.txt
-
-# Configure AWS and start the gateway
-export AWS_REGION=us-east-1
-export API_KEY=bedrock
-export ALLOWED_MODEL_IDS='["anthropic.*", "us.anthropic.*", "us.meta.*"]'
-
-# Run on port 8000
-uvicorn api.app:app --host 0.0.0.0 --port 8000
-```
-
-### Step 2: Configure FlexChat Environment
-
-Create or update your `.env` file in the FlexChat root directory:
+### Option A: run from source against the dev gateway (recommended)
 
 ```bash
-# Core Settings
-ENV=dev
-WEBUI_AUTH=FALSE
-ENABLE_LOGIN_FORM=false
+# Backend
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
 
-# Model Configuration
-BYPASS_MODEL_ACCESS_CONTROL=true
-DEFAULT_MODELS=us.meta.llama3-1-8b-instruct-v1:0
+export OPENAI_API_BASE_URL=https://dev.llm.cloud.flexion.us/v1
+export OPENAI_API_KEY=sk-bf-...            # your personal virtual key
+export ENABLE_OLLAMA_API=false
+export ENABLE_FORWARD_USER_INFO_HEADERS=true
+export DEFAULT_MODELS=bedrock/claude-haiku-5-5
+export WEBUI_SECRET_KEY=local-dev-only
+./dev.sh                                    # uvicorn --reload on :8080
 
-# Bedrock Access Gateway Connection
-# Points to the locally running BAG instance
-OPENAI_API_BASE_URL=http://host.docker.interal:8000/api/v1
-OPENAI_API_KEY=bedrock
-
-# Disable Ollama (we're using Bedrock)
-ENABLE_OLLAMA_API=false
-
-# User Settings
-DEFAULT_USER_ROLE=user
-ENABLE_API_KEYS=true
-USER_PERMISSIONS_FEATURES_API_KEYS=true
-
-
-WEBUI_AUTH=false 
+# Frontend (second terminal, repo root)
+npm ci
+npm run dev                                 # Vite on :5173, proxies to :8080
 ```
 
-### Step 3: Run FlexChat with Docker Compose
+Open `http://localhost:5173` and create the first account (the first user becomes
+admin). Local login uses the normal email/password form; Google OAuth is only configured
+in the deployed environments.
+
+### Option B: build and run the production image
 
 ```bash
-# Build and start FlexChat
-docker-compose up --build
-
-# Or run in detached mode
-docker-compose up -d --build
+docker build -t flexchat:local .
+docker run --rm -p 3000:8080 \
+  -e OPENAI_API_BASE_URL=https://dev.llm.cloud.flexion.us/v1 \
+  -e OPENAI_API_KEY=sk-bf-... \
+  -e ENABLE_OLLAMA_API=false \
+  -e ENABLE_FORWARD_USER_INFO_HEADERS=true \
+  -e DEFAULT_MODELS=bedrock/claude-haiku-5-5 \
+  -v flexchat-data:/app/backend/data \
+  flexchat:local
 ```
 
-FlexChat will be available at `http://localhost:3000`.
+FlexChat is then at `http://localhost:3000`. The repo's `docker-compose.yaml` is
+upstream's (it starts Ollama and has no gateway settings); it is not FlexChat's setup.
+The Docker build needs a large Node heap (the Dockerfile sets 8 GB); give Docker enough
+memory.
 
-### Docker Compose Configuration
+### Option C: a local Bifrost
 
-The `docker-compose.yaml` is configured to:
+To work offline from the shared gateway, or on gateway-side behaviour, run Bifrost
+locally (`maximhq/bifrost`, pinned at the version in flexion-bifrost-infra's
+`lib/environments.ts`) with your own provider credentials, create a virtual key in its
+UI, and point `OPENAI_API_BASE_URL` at `http://localhost:<port>/v1`. To see per-user
+attribution, set `client.logging_headers` to
+`["x-openwebui-user-email", "x-openwebui-chat-id"]` as `lib/bifrost-config.ts` does.
 
-- Build FlexChat from the local Dockerfile
-- Mount a persistent volume for data storage
-- Load environment variables from `.env`
-- Expose local port services like the BAG
-- Add `host.docker.internal` for accessing host services (like the BAG)
-
-```yaml
-services:
-  open-webui:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: open-webui
-    volumes:
-      - open-webui:/app/backend/data
-    network_mode: 'host'
-    env_file:
-      - .env
-    extra_hosts:
-      - host.docker.internal:host-gateway
-    restart: unless-stopped
-```
-
-**Note:** The Ollama service is included in the compose file but is not required when using Bedrock. You can remove or comment out the Ollama service and its dependency if desired.
-
-## Connecting to Bedrock Access Gateway
-
-The `OPENAI_API_BASE_URL` environment variable is set to `http://host.docker.internal:8000/api/v1` to connect FlexChat to the locally running Bedrock Access Gateway.
-
-### Important Notes
-
-- **API Key:** The `OPENAI_API_KEY=bedrock` matches the default API key used by the BAG in local development mode.
-- **Available Models:** The models available in FlexChat depend on the `ALLOWED_MODEL_IDS` configured in the Bedrock Access Gateway.
-
-### Updating OPENAI_API_BASE_URL for Docker
-
-If FlexChat is running in Docker and BAG is running on your host:
+### Running the tests
 
 ```bash
-# In .env, use host.docker.internal for Docker-to-host communication
-OPENAI_API_BASE_URL=http://host.docker.internal:8000/api/v1
+cd backend
+PYTHONPATH=. WEBUI_SECRET_KEY=x DATA_DIR=$(mktemp -d) python -m pytest -q open_webui/test
 ```
 
-## Flexion Customizations
+Fork-owned tests: `open_webui/test/test_oauth_google_groups.py` and
+`open_webui/test/migrations/test_flex0001_dup_email_repair.py`.
 
-The `flex` branch includes the following Flexion-specific changes:
+## Environment variables
 
-### Branding
-- Application name changed from "Open WebUI" to "FlexChat"
-- Custom Flexion logo used for favicons and splash screens
-- Updated site manifest and HTML title
+What the deployed service sets (from `open-webui-service.ts` and `bin/cdk-infra.ts`),
+plus what matters locally. Secrets are injected from Secrets Manager, never as plain env.
 
-### Configuration Defaults
-- Default integration with Bedrock Access Gateway
-- Ollama disabled by default
-- Google OAuth pre-configured (credentials required)
+| Variable | Deployed value | Notes |
+|---|---|---|
+| `OPENAI_API_BASE_URL` | `https://llm.cloud.flexion.us/v1` (dev: `https://dev.llm.cloud.flexion.us/v1`) | Bifrost |
+| `OPENAI_API_KEY` | Bifrost virtual key (secret) | |
+| `ENABLE_FORWARD_USER_INFO_HEADERS` | `true` | Per-user attribution in Bifrost logs |
+| `DEFAULT_MODELS` | `bedrock/claude-haiku-5-5` unless the `DEFAULT_MODELS` GitHub var overrides it | |
+| `ENABLE_OLLAMA_API` | `false` | |
+| `EMBEDDING_ENGINE` (legacy `RAG_EMBEDDING_ENGINE`) | `openai` | Infra currently sets the legacy name |
+| `EMBEDDING_MODEL` (legacy `RAG_EMBEDDING_MODEL`) | `bedrock/amazon.titan-embed-text-v2:0` | Infra currently sets the legacy name |
+| `EMBEDDING_OPENAI_API_BASE_URL` / `EMBEDDING_OPENAI_API_KEY` (legacy `RAG_OPENAI_API_BASE_URL` / `RAG_OPENAI_API_KEY`) | unset; fall back to `OPENAI_API_BASE_URL` / `OPENAI_API_KEY` | |
+| `SYSTEM_MODEL` / `SYSTEM_MODEL_EXTERNAL` (legacy `TASK_MODEL` / `TASK_MODEL_EXTERNAL`) | unset | Model for titles, tags, follow-ups and the Model Helper |
+| `ENABLE_LOGIN_FORM` | `false` | Google SSO only |
+| `ENABLE_OAUTH_SIGNUP`, `ENABLE_OAUTH_ROLE_MANAGEMENT` | `true` | |
+| `OAUTH_ROLES_CLAIM` / `OAUTH_EMAIL_CLAIM` | `groups` / `email` | |
+| `OAUTH_ALLOWED_ROLES` / `OAUTH_ADMIN_ROLES` | Google group emails (GitHub vars) | Users in neither are denied |
+| `OAUTH_MERGE_ACCOUNTS_BY_EMAIL`, `OAUTH_UPDATE_PICTURE_ON_LOGIN` | `true` | |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | GitHub var / secret | |
+| `GOOGLE_OAUTH_SCOPE` | `openid email profile https://www.googleapis.com/auth/cloud-identity.groups.readonly` | The groups scope turns on the Cloud Identity groups lookup |
+| `OPENID_PROVIDER_URL` | Google's discovery URL | |
+| `WEBUI_URL` | `https://<domain>` | OAuth redirects |
+| `WEBUI_SECRET_KEY` | generated secret, retained | Shared with the migration task |
+| `ENABLE_DB_MIGRATIONS` | `false` | CD runs migrations as a separate task |
+| `ENABLE_PERSISTENT_CONFIG` | `false` | Env vars win on every restart |
+| `DEFAULT_USER_ROLE` | `user` | |
+| `BYPASS_MODEL_ACCESS_CONTROL` | `true` | Every user sees every gateway model |
+| `ENABLE_API_KEYS`, `USER_PERMISSIONS_FEATURES_API_KEYS` | `true` | Personal API keys for all users |
+| `UVICORN_WORKERS` | `4` | |
+| `ENV` | `dev` outside prod | Enables `/docs` in dev |
+| Security headers (`CONTENT_SECURITY_POLICY`, `XFRAME_OPTIONS`, `CORS_ALLOW_ORIGIN`, …) | see `open-webui-service.ts` | |
+
+**About the variable names.** Upstream v0.14 renamed the retrieval and task-model
+variables: `RAG_EMBEDDING_*` → `EMBEDDING_*`, `RAG_OPENAI_API_*` → `EMBEDDING_OPENAI_API_*`,
+`TASK_MODEL*` → `SYSTEM_MODEL*`, `RAG_TOP_K` → `RETRIEVAL_TOP_K`, and so on. v0.14 still reads
+the old names as fallbacks, so existing deployments keep working. While `flex` is on
+v0.11.3 **only the legacy names are read**; prefer the new names once the v0.14 merge
+lands, and set only one of each pair.
+
+## Flexion customizations
+
+Everything `flex` changes relative to its upstream base (`git diff v0.11.3 origin/flex --stat`).
+These must survive every upstream sync; `scripts/upstream-sync.sh verify` checks that
+mechanically (see below).
+
+### Backend
+
+| File | What it does |
+|---|---|
+| `backend/open_webui/utils/oauth.py` | **Google Groups OAuth.** When the provider is Google and `GOOGLE_OAUTH_SCOPE` includes `cloud-identity.groups.readonly`, `get_user_role` fetches the user's transitive *security* groups from the Cloud Identity API and uses them as roles against `OAUTH_ALLOWED_ROLES` / `OAUTH_ADMIN_ROLES`. Docs: [`docs/oauth-google-groups.md`](docs/oauth-google-groups.md). |
+| `backend/open_webui/utils/oauth.py` (fail-closed) | **In progress** (branch `fix/oauth-google-groups-fail-closed`, not yet on `flex`): when Google is the provider and role management is on, an empty or failed groups lookup must deny sign-in (403) instead of falling back to the ID-token claims. Today it falls back. |
+| `backend/open_webui/test/test_oauth_google_groups.py` | Tests for the above. |
+| `backend/open_webui/routers/models.py` | **Provider icons by model ID.** `get_model_profile_image` serves a provider logo from `static/static/providers/` based on the model ID (strips region prefixes like `us.`, applies aliases like `gpt-` → OpenAI), configured by `providers.json`. |
+| `backend/open_webui/routers/tasks.py`, `utils/task.py`, `constants.py` | **Model Helper backend.** `POST /api/v1/tasks/model_recommendation/completions` asks the task/system model to recommend 1-3 models for a described task (`TASKS.MODEL_RECOMMENDATION`, `model_recommendation_template()`). |
+| `backend/open_webui/migrations/versions/flex0001_dup_email_repair.py` | **Fork-owned Alembic migration** (#35). Merges duplicate `user` rows that share a case-folded email onto one keeper, so upstream's unique-email index can build. A no-op on a clean DB; a restore guard for pre-2026-09-03 backups. Tested in `test/migrations/test_flex0001_dup_email_repair.py`. |
+| `backend/open_webui/migrations/versions/3c9b0ca343fd_add_knowledge_directory_table.py` | `down_revision` re-pointed to `flex0001_dup_email_repair` so the graph has one head. **Do not restore upstream's value during a sync** (two heads = boot crash loop). |
+
+### Frontend
+
+| File | What it does |
+|---|---|
+| `src/lib/components/chat/ModelHelperModal.svelte`, `src/lib/apis/index.ts` (`generateModelRecommendation`) | **Model Helper UI.** Note: the button that opened the modal lived in `Navbar.svelte` and was lost in an earlier sync; the component is currently not mounted anywhere. Restore the button or delete the feature. |
+| `src/lib/components/chat/Placeholder.svelte` | "Welcome To FlexChat" heading on the new-chat screen. |
+| `static/static/providers/` | Provider logos plus `providers.json` (icon map, region prefixes, model-prefix aliases). |
+
+### Build and repo
+
+| File | What it does |
+|---|---|
+| `Dockerfile` | `NODE_OPTIONS=--max-old-space-size=8192` for the Vite build (4096 OOM'd); strips IPv6 CIDR entries from `no_proxy`/`NO_PROXY` before `pip install` (OrbStack injects ranges httpx can't parse). |
+| `.github/workflows/publish-flex-image.yml` | Manual workflow that builds `flex` on an ARM runner and pushes `open-webui-<env>:<version>` to ECR. |
+| `.github/workflows/upstream-sync.yml` | The old rebase-based sync. **Disabled** in GitHub (it silently dropped Flexion features); superseded by `scripts/upstream-sync.sh`. |
+| `.github/workflows/*.disabled` | Upstream workflows (Docker Hub/GHCR publish, PyPI release, formatting) switched off for the fork. |
+| `functions/` | Reference copies of Open WebUI functions installed through Admin → Functions (not loaded automatically): `actions/transcribe-audio.py`, `filters/cameron-walls-transcription.py`, `pipes/advising-agent-answers.py`, and two Gemini pipes (`pipes/gemini.pipe.py`, `pipes/maintained-gemini-pipe.py`) that are being retired in favour of Gemini through Bifrost. |
+| `docs/oauth-google-groups.md`, `README_FLEXION.md` | Fork docs. |
+
+`OPENAI_API_CONFIGS` from env is **not** a fork patch any more: upstream reads it natively.
+
+## Keeping up with upstream
+
+`flex` tracks upstream release tags by **merging** them (never rebasing). The tooling is
+`scripts/upstream-sync.sh`, introduced in PR #36 (`design/upstream-sync-v2`); until that
+PR merges, take the script from that branch:
+`git show origin/design/upstream-sync-v2:scripts/upstream-sync.sh > /tmp/upstream-sync.sh`.
+
+```bash
+git remote add upstream https://github.com/open-webui/open-webui.git   # once
+git fetch upstream --tags --prune --force
+git fetch origin
+
+# 1. Branch from flex
+git switch -c upstream-sync/vX.Y.Z-$(date +%Y%m%d) origin/flex
+
+# 2. Merge the release tag. Conflicts in .github/workflows keep flex's version,
+#    lock files take upstream's; everything else is left as conflict markers
+bash scripts/upstream-sync.sh merge vX.Y.Z
+
+# 3. Resolve the remaining markers by hand, keeping Flexion intent, then commit
+git add -A && git commit
+
+# 4. Prove no Flexion change was silently replaced by upstream's version
+bash scripts/upstream-sync.sh verify
+```
+
+How `verify` works: for every path Flexion changed relative to the previous upstream
+base, it fails if the path was deleted, or if the merge result is byte-identical to
+upstream's version at the new tag (the signature of a silently dropped change). When
+taking upstream's version is genuinely right (lock files; a change upstream now ships
+natively), add the path to `.github/upstream-sync-accept-upstream.txt` **with a reason**,
+in the same PR.
+
+Then:
+
+1. Push the branch and open a PR to `flex`, including the conflict-resolution log the
+   script writes (under `$(git rev-parse --git-path upstream-sync)`).
+2. Run the backend tests and a frontend build; check the fork features by hand (Google
+   sign-in allowed **and** denied, provider icons, Model Helper, Gemini, RAG).
+3. Check for new Alembic revisions: anything that rewrites data needs a backup and a
+   rehearsal against a copy of the prod database before prod.
+4. After merge, publish the image with **Publish flex image to ECR**
+   (`version=vX.Y.Z`, `environment=dev`, then `prod` once dev is verified) and bump the
+   image tag in flexion-open-webui-infra. Merging to that repo's `main` deploys to prod.
+
+The rebase runbook that used to live here is obsolete; do not rebase `flex`.
+
+## Ownership
+
+<!-- TODO: fill in once leadership names an owner. -->
+
+| Role | Who |
+|---|---|
+| Service owner (accountable) | _TBD_ |
+| Maintainers (at least two) | _TBD_ |
+| Bifrost gateway / virtual keys | _TBD_ (flexion-bifrost-infra) |
+| AWS account / infra | _TBD_ (flexion-open-webui-infra) |
+| Escalation channel | _TBD_ |
+
+A `CODEOWNERS` file should follow once maintainers are named.
 
 ## Troubleshooting
 
-### FlexChat can't connect to models
+- **No models in the list.** Check `OPENAI_API_BASE_URL` ends in `/v1` and the key is a
+  valid `sk-bf-…` virtual key (`curl -H "Authorization: Bearer $OPENAI_API_KEY"
+  $OPENAI_API_BASE_URL/models`). A 401/400 from Bifrost means a missing, malformed or
+  deactivated key; an empty list means the key's provider/model allowlist excludes
+  everything.
+- **A model is listed but fails.** Use the provider-prefixed ID Bifrost lists
+  (e.g. `bedrock/…`); raw Bedrock IDs without an inference profile 400.
+- **Usage isn't attributed per user in Bifrost.** Check
+  `ENABLE_FORWARD_USER_INFO_HEADERS=true` and that `FORWARD_USER_INFO_HEADER_JWT_SECRET` is unset.
+- **Google sign-in denied.** The user must be in a group listed in
+  `OAUTH_ALLOWED_ROLES` or `OAUTH_ADMIN_ROLES`; groups come from Cloud Identity security
+  groups (see [`docs/oauth-google-groups.md`](docs/oauth-google-groups.md)).
+- **Docker build OOMs.** Give Docker more memory; the frontend build needs ~8 GB heap.
 
-1. Verify the Bedrock Access Gateway is running on port 8000
-2. Check that `OPENAI_API_BASE_URL` is correctly set
-3. If using Docker, try using `0.0.0.0` and setting `network_mode: 'host'`
+## Related documentation
 
-### No models appearing in the UI
-
-1. Check BAG logs for any authentication errors
-2. Verify your AWS credentials have Bedrock invoke permissions
-3. Confirm `ALLOWED_MODEL_IDS` in BAG includes the models you expect
-
-### Docker build fails
-
-1. Ensure Docker has sufficient resources allocated
-2. Try clearing Docker cache: `docker-compose build --no-cache`
-
-## Related Documentation
-
-- [Open WebUI Documentation](https://docs.openwebui.com/)
-- [Flexion Bedrock Access Gateway](https://github.com/flexion/bedrock-access-gateway/blob/main/README_FLEXION.md)
-- [Amazon Bedrock Documentation](https://docs.aws.amazon.com/bedrock/)
+- [Open WebUI documentation](https://docs.openwebui.com/)
+- flexion-open-webui-infra: `README.md`, `cdk-infra/DEPLOYMENT.md`, `docs/UPGRADING.md`
+- flexion-bifrost-infra: `README.md`, `docs/key-broker-api.md`, `docs/vertex-gemini.md`
