@@ -18,6 +18,9 @@
 	import { slide } from 'svelte/transition';
 
 	import Tooltip from '../common/Tooltip.svelte';
+	// Flexion: Model Helper (originally #21, lost in the v0.11.3 sync)
+	import ModelHelperModal from './ModelHelperModal.svelte';
+	import Sparkles from '../icons/Sparkles.svelte';
 	import AdjustmentsHorizontal from '../icons/AdjustmentsHorizontal.svelte';
 
 	import PencilSquare from '../icons/PencilSquare.svelte';
@@ -56,6 +59,10 @@
 	$: tabBarActions = renderTabBarActions;
 	export let onSaveTempChat: () => {};
 	export let deleteChatHandler: (id: string) => void;
+	/** Flexion: bound from Chat so the Model Helper can switch the chat's model. */
+	export let selectedModels: string[] = [];
+
+	let showModelHelperModal = false;
 
 	let closedBannerIds = [];
 
@@ -100,6 +107,18 @@
 {/snippet}
 
 {#snippet renderChatActions()}
+	<Tooltip content={$i18n.t('Model Helper')}>
+		<button
+			class="flex size-6 cursor-pointer items-center justify-center rounded-lg text-base-500 transition hover:bg-base-50/40 hover:text-base-700 dark:text-base-400 dark:hover:bg-base-800/40 dark:hover:text-base-200"
+			id="model-helper-button"
+			on:click={() => {
+				showModelHelperModal = true;
+			}}
+			aria-label={$i18n.t('Model Helper')}
+		>
+			<Sparkles className="size-4" strokeWidth="1.5" />
+		</button>
+	</Tooltip>
 	{#if !tabbed}{@render renderTemporaryChatToggle()}{/if}
 	{#if $user?.role === 'user' ? ($user?.permissions?.chat?.temporary ?? true) && !($user?.permissions?.chat?.temporary_enforced ?? false) : true}
 		{#if chat?.id && $temporaryChat}
@@ -143,6 +162,8 @@
 	{#if !tabbed}{@render chatStatus?.()}{/if}
 	{@render chatMenu?.()}
 {/snippet}
+
+<ModelHelperModal bind:show={showModelHelperModal} bind:selectedModels />
 
 <button
 	id="new-chat-button"

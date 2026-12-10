@@ -6687,6 +6687,7 @@
 							bind:tabActions
 							bind:tabBarActions
 							{liveParticipants}
+							bind:selectedModels
 							chat={{
 								id: $chatId,
 								archived: chat?.archived ?? false,
