@@ -1531,11 +1531,20 @@ class OAuthManager:
             log.error(f'Exception during token refresh for provider {provider}: {e}')
             return None
 
-<<<<<<< HEAD
-    async def get_user_role(self, user, user_data, provider=None, access_token=None):
-=======
-    async def get_user_role(self, user, user_data, *, access_token: str | None = None):
->>>>>>> v0.11.4
+    async def get_user_role(
+        self,
+        user,
+        user_data,
+        provider=None,
+        *,
+        access_token: str | None = None,
+        google_access_token: str | None = None,
+    ):
+        # Flexion: `access_token` keeps upstream's meaning (a token-exchange token,
+        # whose claims may be read and whose missing roles deny access).
+        # `google_access_token` is the interactive-login provider token used only to
+        # look up Google Cloud Identity groups; it must not trigger the exchange-only
+        # deny path. Either token may be used for the Cloud Identity lookup.
         auth_config = await get_oauth_runtime_config()
         user_count = await Users.get_num_users()
         if user and user_count == 1:
@@ -1559,44 +1568,31 @@ class OAuthManager:
             # Keep existing users at their current role unless the provider sent roles.
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
-<<<<<<< HEAD
+            groups_access_token = google_access_token or access_token
             if (
-                    provider == "google"
-                    and access_token
-                    and "https://www.googleapis.com/auth/cloud-identity.groups.readonly"
-                    in GOOGLE_OAUTH_SCOPE
+                provider == 'google'
+                and groups_access_token
+                and 'https://www.googleapis.com/auth/cloud-identity.groups.readonly' in GOOGLE_OAUTH_SCOPE
             ):
-                log.debug(
-                    "Google OAuth with Cloud Identity scope detected - fetching groups via API"
-                )
-                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, "")
+                log.debug('Google OAuth with Cloud Identity scope detected - fetching groups via API')
+                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, '')
                 if user_email:
                     try:
-                        google_groups = (
-                            await self._fetch_google_groups_via_cloud_identity(
-                                access_token, user_email
-                            )
+                        google_groups = await self._fetch_google_groups_via_cloud_identity(
+                            groups_access_token, user_email
                         )
-                        if "google_groups" not in user_data:
-                            user_data["google_groups"] = google_groups
+                        if 'google_groups' not in user_data:
+                            user_data['google_groups'] = google_groups
 
                         # Use Google groups as oauth_roles for role determination
                         oauth_roles = google_groups
-                        log.debug(f"Using Google groups as roles: {oauth_roles}")
+                        log.debug(f'Using Google groups as roles: {oauth_roles}')
                     except Exception as e:
-                        log.error(f"Failed to fetch Google groups: {e}")
+                        log.error(f'Failed to fetch Google groups: {e}')
                         oauth_roles = []
 
             # If not using Google groups or Google groups fetch failed, use traditional claims method
-            if not oauth_roles:
-                # Next block extracts the roles from the user data, accepting nested claims of any depth
-                if oauth_claim and oauth_allowed_roles and oauth_admin_roles:
-                    claim_data = user_data
-                    nested_claims = oauth_claim.split(".")
-                    for nested_claim in nested_claims:
-                        claim_data = claim_data.get(nested_claim, {})
-=======
-            if oauth_claim:
+            if not oauth_roles and oauth_claim:
                 claim_data = _get_roles_claim(user_data, oauth_claim)
                 if claim_data is None and access_token is not None:
                     # The exchange endpoint has already validated this token with the provider's userinfo endpoint.
@@ -1605,24 +1601,17 @@ class OAuthManager:
                         claim_data = _get_roles_claim(token_claims, oauth_claim)
                     except jwt.PyJWTError as e:
                         log.debug('Token exchange: cannot decode token claims: %s', e)
->>>>>>> v0.11.4
 
-                    # Try flat claim structure as alternative
-                    if not claim_data:
-                        claim_data = user_data.get(oauth_claim, {})
-
-                    oauth_roles = []
-
-                    if isinstance(claim_data, list):
-                        oauth_roles = claim_data
-                    elif isinstance(claim_data, str):
-                        # Split by the configured separator if present
-                        if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
-                            oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
-                        else:
-                            oauth_roles = [claim_data]
-                    elif isinstance(claim_data, int):
-                        oauth_roles = [str(claim_data)]
+                if isinstance(claim_data, list):
+                    oauth_roles = claim_data
+                elif isinstance(claim_data, str):
+                    # Split by the configured separator if present
+                    if OAUTH_ROLES_SEPARATOR and OAUTH_ROLES_SEPARATOR in claim_data:
+                        oauth_roles = claim_data.split(OAUTH_ROLES_SEPARATOR)
+                    else:
+                        oauth_roles = [claim_data]
+                elif isinstance(claim_data, int):
+                    oauth_roles = [str(claim_data)]
 
             if access_token is not None and not oauth_roles and oauth_allowed_roles and '*' not in oauth_allowed_roles:
                 log.warning('Token exchange denied: no readable roles claim in userinfo or the token')
@@ -1676,17 +1665,17 @@ class OAuthManager:
         user_data,
         provider,
         *,
-<<<<<<< HEAD
-        access_token=None,
-        db=None,
-    ):
-        determined_role = await self.get_user_role(user, user_data, provider, access_token)
-=======
         access_token: str | None = None,
+        google_access_token: str | None = None,
         db=None,
     ):
-        determined_role = await self.get_user_role(user, user_data, access_token=access_token)
->>>>>>> v0.11.4
+        determined_role = await self.get_user_role(
+            user,
+            user_data,
+            provider,
+            access_token=access_token,
+            google_access_token=google_access_token,
+        )
         if user.role == determined_role:
             return user
 
@@ -2176,14 +2165,15 @@ class OAuthManager:
 
             if user:
                 # Role is refreshed here (before the group-management gate below) so that the
-                # gate sees an up-to-date role. `access_token` is threaded through so Google
-                # Cloud Identity group memberships can drive role determination.
+                # gate sees an up-to-date role. The provider token is threaded through as
+                # `google_access_token` so Google Cloud Identity group memberships can drive
+                # role determination without triggering upstream's token-exchange deny path.
                 user = await self.update_user_role_from_oauth(
                     request=request,
                     user=user,
                     user_data=user_data,
                     provider=provider,
-                    access_token=token.get('access_token'),
+                    google_access_token=token.get('access_token'),
                     db=db,
                 )
 
@@ -2269,7 +2259,7 @@ class OAuthManager:
                         name = email
 
                     role = await self.get_user_role(
-                        None, user_data, provider, token.get("access_token")
+                        None, user_data, provider, google_access_token=token.get('access_token')
                     )
 
                     user = await Auths.insert_new_auth(
