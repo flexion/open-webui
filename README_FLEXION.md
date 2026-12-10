@@ -68,6 +68,24 @@ checkable without knowing what the change was.
 It also refuses any committed conflict marker, anywhere, unconditionally, and refuses any change
 to `.github/workflows/`.
 
+Deletions count too: a file Flexion deleted that the merge brings back fails (`RESURRECTED`).
+When upstream renames a file Flexion modified, `verify` follows the rename and checks the new
+path, so the move is neither a false "missing" nor a way for a reverted copy to slip through.
+
+The byte-identity rule cannot see a file that kept only *part* of its Flexion change, or a
+feature an earlier sync already lost (the Model Helper Navbar button disappeared in v0.11.3, so
+`flex` itself had nothing left to diff). As a backstop, `.github/upstream-sync-flex-markers.txt`
+lists `path<TAB>literal` pairs, one per user-visible Flexion feature; `verify` fails if any
+literal is missing from its file. A third field `pending: <note>` marks a feature that is still
+being restored: it only warns, and warns again once present so the flag gets removed. Add a
+marker when you add a Flexion feature; delete it in the same PR if the feature is removed on
+purpose. To try a marker list against an existing sync branch without committing it, set
+`UPSTREAM_SYNC_MARKERS_FILE=/path/to/list`.
+
+`bash scripts/test-upstream-sync.sh` exercises `merge` and `verify` against throwaway repos
+(pass, silent revert, partial drop, deletion, resurrection, rename, accept list, pending
+markers). Run it after changing the script; the verify workflow runs it first.
+
 When taking upstream's version genuinely *is* right — a lock file, or a Flexion change upstream
 has since implemented natively — add the path to `.github/upstream-sync-accept-upstream.txt`
 with a comment. That turns the decision into a small reviewable diff instead of an invisible

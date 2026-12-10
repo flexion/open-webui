@@ -38,6 +38,21 @@
 # change upstream has since implemented natively), the path is added to
 # .github/upstream-sync-accept-upstream.txt in the same PR -- an explicit, small,
 # reviewable diff instead of an invisible revert.
+#
+# Two gaps the byte-identity rule cannot see on its own, closed by checks 4b and 5:
+#
+#   * Deletions. Flexion deleting an upstream file is also Flexion work (F:P absent,
+#     B:P present). If the merge brings it back, that deletion was reverted. And
+#     when upstream RENAMES a file Flexion modified, the Flexion path legitimately
+#     disappears; verify follows the rename and checks the new path instead of
+#     calling it missing or letting a reverted copy through.
+#   * Partial drops, and drops that already happened in an EARLIER sync. A file
+#     that kept half of its Flexion change is not byte-identical to anything, and
+#     a feature already lost on flex (the Model Helper Navbar button in the v0.11.3
+#     sync) has no diff left to compare. For the handful of features that matter
+#     most, .github/upstream-sync-flex-markers.txt names a literal string that must
+#     be in a file after every sync. It is a backstop, not the primary check:
+#     keep it short, one line per user-visible Flexion feature.
 set -euo pipefail
 
 FLEX_REF="${FLEX_REF:-origin/flex}"
@@ -45,6 +60,10 @@ FLEX_REF="${FLEX_REF:-origin/flex}"
 # a file rather than a directory.
 OUT_DIR="${OUT_DIR:-$(git rev-parse --git-path upstream-sync)}"
 ACCEPT_FILE=".github/upstream-sync-accept-upstream.txt"
+MARKERS_FILE=".github/upstream-sync-flex-markers.txt"
+# Read the markers from this working-tree file instead of HEAD:$MARKERS_FILE. Only
+# for trying a new marker list against an existing sync branch; CI never sets it.
+MARKERS_OVERRIDE="${UPSTREAM_SYNC_MARKERS_FILE:-}"
 WF_DIR=".github/workflows"
 
 FAIL=0
@@ -76,6 +95,17 @@ workflow_paths() {
     git ls-tree -r --name-only "$FLEX_REF" -- "$WF_DIR"
     [ -n "${1:-}" ] && git ls-tree -r --name-only "$1" -- "$WF_DIR"
   } | sort -u
+}
+
+# Lines of the marker list: "<path><TAB><literal>[<TAB>pending[: note]]", comments
+# and blank lines removed. Not run through the accept list's "#" stripping, since
+# a literal may legitimately contain "#".
+read_markers() {
+  if [ -n "$MARKERS_OVERRIDE" ]; then
+    cat -- "$MARKERS_OVERRIDE"
+  elif [ -n "$(blob HEAD "$MARKERS_FILE")" ]; then
+    git show "HEAD:$MARKERS_FILE"
+  fi | grep -v -E '^[[:space:]]*(#|$)' || true
 }
 
 read_accept_list() {
@@ -190,7 +220,7 @@ cmd_merge() {
 # Nearest ancestor of HEAD carrying an Upstream-Sync-Target trailer.
 find_merge_commit() {
   git rev-list --max-count=50 HEAD | while read -r c; do
-    if git log -1 --format=%B "$c" | grep -q '^Upstream-Sync-Target: '; then
+    if grep -q '^Upstream-Sync-Target: ' <<< "$(git log -1 --format=%B "$c")"; then
       printf '%s\n' "$c"
       return 0
     fi
@@ -199,7 +229,7 @@ find_merge_commit() {
 
 cmd_verify() {
   local target="${1:-}" mc base flex_tip status path m_blob f_blob t_blob b_blob
-  local n_checked=0 n_reverted=0 n_missing=0
+  local n_checked=0 n_reverted=0 n_missing=0 n_resurrected=0 renamed_to
 
   mc=$(find_merge_commit || true)
   if [ -z "$mc" ]; then
@@ -250,6 +280,12 @@ cmd_verify() {
   local accepted
   accepted=$(read_accept_list HEAD)
 
+  # Paths upstream renamed between the old base and the target, as
+  # "<old><TAB><new>" lines. A Flexion-modified file upstream moved shows up as
+  # missing at its old path; the rename tells verify where to look instead.
+  local upstream_renames
+  upstream_renames=$(git diff --name-status -M --diff-filter=R "$base" "$target" | cut -f2,3)
+
   while IFS=$'\t' read -r status path; do
     [ -n "$path" ] || continue
     case "$path" in "$WF_DIR"/*) continue ;; esac      # covered by check 3
@@ -264,7 +300,28 @@ cmd_verify() {
     t_blob=$(blob "$target" "$path")
     b_blob=$(blob "$base" "$path")
 
+    # --- 4b. Flexion deleted this upstream file --------------------------
+    if [ "$status" = D ]; then
+      if [ -n "$m_blob" ]; then
+        # Flexion removed it on purpose; the merge put it back (typically a
+        # modify/delete conflict resolved by "git add").
+        note "  RESURRECTED (Flexion deleted it): $path"
+        n_resurrected=$((n_resurrected + 1))
+      fi
+      continue
+    fi
+
     if [ -z "$m_blob" ] && [ -n "$f_blob" ]; then
+      renamed_to=$(printf '%s\n' "$upstream_renames" | awk -F'\t' -v p="$path" '$1 == p { print $2; exit }')
+      if [ -n "$renamed_to" ] && [ -n "$(blob HEAD "$renamed_to")" ]; then
+        if [ "$(blob HEAD "$renamed_to")" = "$(blob "$target" "$renamed_to")" ]; then
+          note "  REVERTED TO UPSTREAM (via upstream rename): $path -> $renamed_to"
+          n_reverted=$((n_reverted + 1))
+        else
+          note "  followed upstream rename: $path -> $renamed_to"
+        fi
+        continue
+      fi
       note "  MISSING: $path"
       n_missing=$((n_missing + 1))
       continue
@@ -281,12 +338,49 @@ cmd_verify() {
     if [ "$t_blob" = "$b_blob" ] && [ -n "$f_blob" ] && [ "$m_blob" != "$f_blob" ]; then
       warn "$path changed by the sync although upstream ${target} did not touch it — confirm this was intentional."
     fi
-  done < <(git diff --no-renames --name-status --diff-filter=AM "$base" "$flex_tip")
+  done < <(git diff --no-renames --name-status --diff-filter=AMDT "$base" "$flex_tip")
 
   [ "$n_missing" = 0 ] \
     || fail "$n_missing Flexion file(s) are missing from the merge result (listed above)."
   [ "$n_reverted" = 0 ] \
     || fail "$n_reverted Flexion-modified file(s) are byte-identical to upstream ${target} — their Flexion changes were dropped. Restore them, or add the path to $ACCEPT_FILE with a comment explaining why upstream's version is now correct."
+  [ "$n_resurrected" = 0 ] \
+    || fail "$n_resurrected file(s) Flexion deleted are back in the merge result (listed above). Delete them again, or add the path to $ACCEPT_FILE if upstream's file is now wanted."
+
+  # --- 5. Flexion feature markers ------------------------------------------
+  # Catches what rule 4 cannot: partial drops, and features already lost on flex
+  # by an earlier sync. A "pending" marker is one not yet true on flex (the
+  # feature is being restored); it only warns, and warns again once it is
+  # satisfied so the flag gets removed and the marker starts enforcing.
+  local m_path m_literal m_flag n_markers=0 n_marker_fail=0
+  while IFS=$'\t' read -r m_path m_literal m_flag; do
+    [ -n "$m_path" ] || continue
+    if [ -z "$m_literal" ]; then
+      fail "Malformed line in $MARKERS_FILE (need <path><TAB><literal>): $m_path"
+      continue
+    fi
+    n_markers=$((n_markers + 1))
+    # git grep, not "git show | grep -q": under pipefail, grep -q exiting early
+    # SIGPIPEs git show on large files and the match reads as a miss.
+    if git grep -q -F -e "$m_literal" HEAD -- "$m_path" 2>/dev/null; then
+      case "$m_flag" in
+        pending*) warn "Pending marker is now present — remove the 'pending' flag in $MARKERS_FILE so it is enforced: $m_path: $m_literal" ;;
+      esac
+      continue
+    fi
+    case "$m_flag" in
+      pending*)
+        warn "Pending marker still missing ($m_flag): $m_path: $m_literal"
+        ;;
+      *)
+        note "  MARKER MISSING: $m_path: $m_literal"
+        n_marker_fail=$((n_marker_fail + 1))
+        ;;
+    esac
+  done < <(read_markers)
+  [ "$n_marker_fail" = 0 ] \
+    || fail "$n_marker_fail Flexion feature marker(s) from $MARKERS_FILE are missing (listed above). A Flexion feature was dropped or partly dropped; restore it. If the feature was removed on purpose, delete its marker line in the same PR."
+  note "verify: $n_markers feature marker(s) checked."
 
   note "verify: checked $n_checked Flexion-touched path(s)."
   if [ "$FAIL" = 0 ]; then

@@ -34,6 +34,11 @@ jobs:
           git remote add upstream https://github.com/open-webui/open-webui.git
           git fetch upstream --tags --prune --force
 
+      - name: Self-test the sync script
+        # Throwaway-repo tests of merge/verify, so a broken script cannot pass a
+        # sync PR by accident.
+        run: bash scripts/test-upstream-sync.sh
+
       - name: Verify
         # The target tag and the flex tip the sync was cut from are read from the
         # merge commit's trailers, so this needs no inputs and cannot drift from
