@@ -187,6 +187,12 @@ async def get_system_oauth_token(request, user):
     return oauth_token
 
 
+GOOGLE_CLOUD_IDENTITY_GROUPS_SCOPE = 'https://www.googleapis.com/auth/cloud-identity.groups.readonly'
+
+
+class GoogleGroupsFetchError(Exception):
+    """The Cloud Identity group lookup could not be completed (as opposed to returning no groups)."""
+
 OAUTH_RESOURCE_PARAMETER_MODES = {'auto', 'include', 'omit'}
 
 OAUTH_RUNTIME_CONFIG = {
@@ -1745,36 +1751,56 @@ class OAuthManager(OAuthSessionRefresher):
             # Keep existing users at their current role unless the provider sent roles.
             role = user.role if user else auth_config.DEFAULT_USER_ROLE
 
-            # Flexion: Google Workspace groups (Cloud Identity API) drive role determination.
-            if (
-                    provider == "google"
-                    and access_token
-                    and "https://www.googleapis.com/auth/cloud-identity.groups.readonly"
-                    in GOOGLE_OAUTH_SCOPE
-            ):
-                log.debug(
-                    "Google OAuth with Cloud Identity scope detected - fetching groups via API"
-                )
-                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, "")
-                if user_email:
+            google_groups_mode = (
+                provider == 'google'
+                and access_token
+                and GOOGLE_CLOUD_IDENTITY_GROUPS_SCOPE in GOOGLE_OAUTH_SCOPE
+            )
+            # Wildcard allowed roles admit everyone, so there is nothing to fail closed on.
+            fail_closed = '*' not in (oauth_allowed_roles or [])
+
+            if google_groups_mode:
+                log.debug('Google OAuth with Cloud Identity scope detected - fetching groups via API')
+                user_email = user_data.get(auth_config.OAUTH_EMAIL_CLAIM, '')
+                google_groups = None
+                if not user_email:
+                    log.error('Google groups lookup skipped: no email claim in OAuth user data')
+                else:
                     try:
-                        google_groups = (
-                            await self._fetch_google_groups_via_cloud_identity(
-                                access_token, user_email
-                            )
+                        google_groups = await self._fetch_google_groups_via_cloud_identity(
+                            access_token, user_email
                         )
-                        if "google_groups" not in user_data:
-                            user_data["google_groups"] = google_groups
+                    except GoogleGroupsFetchError as e:
+                        log.error(f'Failed to fetch Google groups for {user_email}: {e}')
 
-                        # Use Google groups as oauth_roles for role determination
-                        oauth_roles = google_groups
-                        log.debug(f"Using Google groups as roles: {oauth_roles}")
-                    except Exception as e:
-                        log.error(f"Failed to fetch Google groups: {e}")
-                        oauth_roles = []
+                if google_groups is not None:
+                    if 'google_groups' not in user_data:
+                        user_data['google_groups'] = google_groups
+                    # Use Google groups as oauth_roles for role determination
+                    oauth_roles = google_groups
+                    log.debug(f'Using Google groups as roles: {oauth_roles}')
 
-            # Not using Google groups, or the fetch failed: fall back to the configured roles claim.
-            if not oauth_roles and oauth_claim:
+                # In Google groups mode the groups ARE the roles claim; Google userinfo
+                # carries no roles claim, so falling back to it would skip the role check
+                # entirely and admit the user with DEFAULT_USER_ROLE. Fail closed instead.
+                if not oauth_roles and fail_closed:
+                    reason = (
+                        'Google group lookup failed'
+                        if google_groups is None
+                        else 'user is a member of no Google security groups'
+                    )
+                    log.warning(
+                        f'OAuth login denied for {user_email or "<unknown>"}: {reason} '
+                        f'(Google groups role management, allowed: {oauth_allowed_roles}, '
+                        f'admin: {oauth_admin_roles})'
+                    )
+                    raise HTTPException(
+                        status.HTTP_403_FORBIDDEN,
+                        detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+                    )
+
+            # Not using Google groups: fall back to the configured roles claim.
+            if not oauth_roles and not google_groups_mode and oauth_claim:
                 claim_data = _get_claim(user_data, oauth_claim)
                 if claim_data is None and token_claims is not None:
                     claim_data = _get_claim(token_claims, oauth_claim)
@@ -1877,7 +1903,13 @@ class OAuthManager(OAuthSessionRefresher):
             user_email: User's email address
 
         Returns:
-            List of group email addresses the user belongs to
+            List of group email addresses the user belongs to (possibly empty
+            when the user genuinely belongs to no security groups).
+
+        Raises:
+            GoogleGroupsFetchError: if the lookup could not be completed (non-200
+            response, network error, malformed response). Callers must not treat
+            a failed lookup as "no groups".
         """
         groups = []
         base_url = "https://content-cloudidentity.googleapis.com/v1/groups/-/memberships:searchTransitiveGroups"
@@ -1922,19 +1954,21 @@ class OAuthManager(OAuthSessionRefresher):
                                 break
                         else:
                             error_text = await resp.text()
-                            log.error(
-                                f"Failed to fetch Google groups (status {resp.status})"
-                            )
+                            api_message = 'non-JSON error response'
                             try:
                                 error_json = json.loads(error_text)
-                                if "error" in error_json:
-                                    log.error(f"API error: {error_json['error'].get('message', 'Unknown error')}")
-                            except json.JSONDecodeError:
-                                log.error("Error response contains non-JSON data")
-                            break
+                                if isinstance(error_json, dict) and 'error' in error_json:
+                                    api_message = error_json['error'].get('message', 'Unknown error')
+                            except (json.JSONDecodeError, AttributeError):
+                                pass
+                            raise GoogleGroupsFetchError(
+                                f'Cloud Identity API returned status {resp.status}: {api_message}'
+                            )
 
+        except GoogleGroupsFetchError:
+            raise
         except Exception as e:
-            log.error(f"Error fetching Google groups via Cloud Identity API: {e}")
+            raise GoogleGroupsFetchError(f'Error calling Cloud Identity API: {e}') from e
 
         log.info(f"Retrieved {len(groups)} Google groups for user {user_email}")
         return groups
@@ -2340,8 +2374,9 @@ class OAuthManager(OAuthSessionRefresher):
 
             if user:
                 # Role is refreshed here (before the group-management gate below) so that the
-                # gate sees an up-to-date role. `access_token` is threaded through so Google
-                # Cloud Identity group memberships can drive role determination.
+                # gate sees an up-to-date role. The provider token is threaded through as
+                # `access_token` so Google Cloud Identity group memberships can drive role
+                # determination (the token-exchange path passes token_claims instead).
                 user = await self.update_user_role_from_oauth(
                     request=request,
                     user=user,
@@ -2434,9 +2469,7 @@ class OAuthManager(OAuthSessionRefresher):
                         log.warning('Username claim is missing, using email as name')
                         name = email
 
-                    role = await self.get_user_role(
-                        None, user_data, provider, token.get("access_token")
-                    )
+                    role = await self.get_user_role(None, user_data, provider, token.get('access_token'))
 
                     user = await Auths.insert_new_auth(
                         email=email,
