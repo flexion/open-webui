@@ -11,7 +11,7 @@
 	import Loader from '$lib/components/common/Loader.svelte';
 	import SearchInput from './SearchInput.svelte';
 
-	const i18n = getContext('i18n');
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	export let onSelect = (e) => {};
 
@@ -61,7 +61,7 @@
 	const getItemsPage = async (activeRequestId = requestId) => {
 		itemsLoading = true;
 		const res = query.trim()
-			? await searchNotes(localStorage.token, query.trim(), null, null, null, page).catch(
+			? await searchNotes(localStorage.token, query.trim(), null, 'read', null, page).catch(
 					() => null
 				)
 			: await getNoteList(localStorage.token, page).catch(() => {
@@ -83,8 +83,7 @@
 				return {
 					...note,
 					type: 'note',
-					name: note.title,
-					description: dayjs(note.updated_at / 1000000).fromNow()
+					name: note.title
 				};
 			})
 		];
@@ -117,14 +116,14 @@
 					<Spinner />
 				</div>
 			{:else if items.length === 0}
-				<div class="text-center text-xs text-gray-500 py-3">{$i18n.t('No notes found')}</div>
+				<div class="text-center text-xs text-base-500 py-3">{$i18n.t('No notes found')}</div>
 			{:else}
 				<div class="flex flex-col gap-0.5">
 					{#each items as item, idx}
 						<button
-							class=" h-[1.6875rem] px-2 rounded-xl w-full text-left flex justify-between items-center text-[0.8125rem] font-normal {idx ===
+							class=" h-[1.6875rem] px-2 rounded-xl w-full text-start flex justify-between items-center text-[0.8125rem] font-normal {idx ===
 							selectedIdx
-								? ' bg-gray-50/40 dark:bg-gray-800/40 dark:text-gray-100 selected-command-option-button'
+								? ' bg-base-50/40 dark:bg-base-800/40 dark:text-base-100 selected-command-option-button'
 								: ''}"
 							type="button"
 							on:click={() => {
@@ -140,13 +139,15 @@
 							}}
 							data-selected={idx === selectedIdx}
 						>
-							<div class="text-black dark:text-gray-100 flex items-center gap-1.5">
+							<div class="text-base-1000 dark:text-base-100 flex items-center gap-1.5">
 								<Tooltip content={$i18n.t('Note')} placement="top">
 									<PageEdit className="size-3.5" />
 								</Tooltip>
 
 								<Tooltip
-									content={item.description || decodeString(item?.name)}
+									content={dayjs(item.updated_at / 1000000)
+										.locale($i18n.language)
+										.fromNow()}
 									placement="top-start"
 								>
 									<div class="line-clamp-1 flex-1">

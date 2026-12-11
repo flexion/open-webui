@@ -1,0 +1,45 @@
+# Flexion feature markers: literal strings that MUST exist after every upstream sync.
+#
+# scripts/upstream-sync.sh verify fails if any listed literal is missing from its
+# file at HEAD. This is the backstop for what the derived no-silent-drop check
+# cannot see: a file that kept only part of its Flexion change, and a feature that
+# an EARLIER sync already lost (nothing is left on flex to diff against).
+#
+# Format, one marker per line, TAB-separated:
+#   <repo-relative path><TAB><literal string, matched with grep -F>[<TAB>pending: <note>]
+# Lines starting with # are comments. Pick a literal that only exists because of
+# the Flexion feature and survives cosmetic upstream reformatting.
+#
+# "pending" marks a marker that is NOT yet true on flex because the feature is
+# being restored. It only warns. Once the restore merges, verify warns that the
+# marker is satisfied: delete the pending field in that same PR so it enforces.
+#
+# Keep this short: one line per user-visible Flexion feature. When a feature is
+# removed on purpose, delete its line in the same PR.
+
+# Model Helper modal button in the chat Navbar. Lost in the v0.11.3 sync (#33):
+# ModelHelperModal.svelte still exists but nothing imports it.
+src/lib/components/chat/Navbar.svelte	import ModelHelperModal from
+
+# Google OAuth Groups via Cloud Identity (docs/oauth-google-groups.md).
+backend/open_webui/utils/oauth.py	_fetch_google_groups_via_cloud_identity
+
+# FlexChat branding on the empty-chat placeholder.
+src/lib/components/chat/Placeholder.svelte	Welcome To FlexChat
+
+# Provider icon by model id (static/static/providers/).
+backend/open_webui/routers/models.py	def get_provider_icon_path(
+
+# Model recommendation feature flag / permission key.
+backend/open_webui/constants.py	MODEL_RECOMMENDATION
+
+# Duplicate-email repair migration (#35). Matching its revision id also catches
+# a rewrite that keeps the filename.
+backend/open_webui/migrations/versions/flex0001_dup_email_repair.py	flex0001
+
+# Frontend build heap size; the image build OOMs without it.
+Dockerfile	NODE_OPTIONS="--max-old-space-size=8192"
+
+# Gateway-aware provider icons and model allow-lists (curated model list).
+backend/open_webui/routers/openai.py	def curate_model_list
+backend/open_webui/routers/models.py	gateway ids are
