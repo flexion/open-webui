@@ -22,12 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FLEX_REF: origin/flex
-      OUT_DIR: ${{ runner.temp }}/upstream-sync
     steps:
       - name: Checkout the PR head with full history
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      # runner.temp is not available in job-level env, so set OUT_DIR here.
+      - name: Set the output directory
+        run: echo "OUT_DIR=$RUNNER_TEMP/upstream-sync" >> "$GITHUB_ENV"
 
       - name: Fetch upstream tags
         run: |
