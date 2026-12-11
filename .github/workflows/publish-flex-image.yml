@@ -25,6 +25,12 @@ jobs:
     name: Build flex@${{ github.sha }} → open-webui-${{ inputs.environment }}:${{ inputs.version }}
     # ARM-native runner — matches Fargate ARM target, no QEMU emulation needed.
     runs-on: ubuntu-24.04-arm
+    # Bound to the target GitHub environment. For prod this is the gate: the
+    # prod OIDC role trusts repo:flexion/open-webui:environment:prod, so the
+    # 'prod' environment's required reviewers and deployment-branch rules
+    # decide which runs may push to open-webui-prod (any release branch they
+    # allow, not only flex). Set those up in Settings -> Environments.
+    environment: ${{ inputs.environment }}
     env:
       AWS_REGION: ${{ secrets.AWS_REGION }}
       REPOSITORY: open-webui-${{ inputs.environment }}
