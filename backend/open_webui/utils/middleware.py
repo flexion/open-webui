@@ -145,6 +145,7 @@ from open_webui.utils.misc import (
 from open_webui.utils.models import check_model_access
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.payload import apply_params_to_form_data, apply_system_prompt_to_body
+from open_webui.utils.flexion_defaults import apply_default_system_prompt
 from open_webui.utils.plugin import load_function_module_by_id
 from open_webui.utils.response import (
     convert_responses_stream_to_chat_completions,
@@ -2562,6 +2563,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             )  # Required to handle system prompt variables
         except Exception:
             pass
+
+    # Flexion: DEFAULT_MODEL_PARAMS.system as the org-wide default (utils/flexion_defaults.py).
+    form_data = await apply_default_system_prompt(form_data, model, metadata, user)
 
     form_data = await convert_url_images_to_base64(form_data, user=user)
 

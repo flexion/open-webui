@@ -73,3 +73,40 @@ def test_allow_list_falls_back_to_bare_entries():
     assert partial['data'][1] == {'id': 'z', 'name': 'z', 'owned_by': 'openai', 'openai': {'id': 'z'}, 'urlIdx': 2}
     offline = curate_model_list(None, ['x'], 0)
     assert [m['id'] for m in offline['data']] == ['x']
+
+
+def test_allow_list_attaches_model_meta_as_info_meta():
+    fetched = {'data': [{'id': 'a', 'name': 'Model A'}, {'id': 'b', 'name': 'Model B'}]}
+    meta = {
+        'a': {
+            'description': 'Strong at tools',
+            'capabilities': {'web_search': True},
+            'defaultFeatureIds': ['web_search'],
+            'system': 'not a meta key',
+        },
+        'z': {'description': 'Bare id'},
+    }
+    result = curate_model_list(fetched, ['a', 'b', 'z'], 0, None, meta)
+    a, b, z = result['data']
+    assert a['info'] == {
+        'meta': {
+            'description': 'Strong at tools',
+            'capabilities': {'web_search': True},
+            'defaultFeatureIds': ['web_search'],
+        }
+    }
+    assert 'info' not in b
+    assert z['info'] == {'meta': {'description': 'Bare id'}}
+
+
+def test_model_meta_is_copied_not_shared():
+    meta = {'a': {'defaultFeatureIds': ['web_search']}}
+    result = curate_model_list({'data': [{'id': 'a'}]}, ['a'], 0, None, meta)
+    result['data'][0]['info']['meta']['defaultFeatureIds'].append('code_interpreter')
+    assert meta['a']['defaultFeatureIds'] == ['web_search']
+
+
+def test_model_meta_ignores_malformed_entries():
+    result = curate_model_list({'data': [{'id': 'a'}, {'id': 'b'}]}, ['a', 'b'], 0, None, {'a': 'oops', 'b': {}})
+    assert all('info' not in model for model in result['data'])
+    assert curate_model_list({'data': [{'id': 'a'}]}, ['a'], 0, None, ['not', 'a', 'dict'])['data'][0] == {'id': 'a'}

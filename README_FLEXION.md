@@ -165,7 +165,9 @@ cd backend
 PYTHONPATH=. WEBUI_SECRET_KEY=x DATA_DIR=$(mktemp -d) python -m pytest -q open_webui/test
 ```
 
-Fork-owned tests: `open_webui/test/test_oauth_google_groups.py` and
+Fork-owned tests: `open_webui/test/test_oauth_google_groups.py`,
+`open_webui/test/test_model_curation.py`, `open_webui/test/test_model_recommendation.py`,
+`open_webui/test/test_flexion_default_system_prompt.py` and
 `open_webui/test/migrations/test_flex0001_dup_email_repair.py`.
 
 ## Environment variables
@@ -225,6 +227,8 @@ mechanically (see below).
 | `backend/open_webui/routers/models.py` | **Provider icons by model ID.** `get_model_profile_image` serves a provider logo from `static/static/providers/` based on the model ID (strips region prefixes like `us.`, applies aliases like `gpt-` → OpenAI), configured by `providers.json`. |
 | `backend/open_webui/routers/system_model.py`, `utils/task.py`, `constants.py` | **Model Helper backend.** `POST /api/v1/system_model/model_recommendation/completions` asks the system model to recommend 1-3 models for a described task (`TASKS.MODEL_RECOMMENDATION`, `model_recommendation_template()`). v0.14 turned `routers/tasks.py` into the task-management feature and moved the generation endpoints to `system_model.py`; `tasks.py` is upstream's (listed in `.github/upstream-sync-accept-upstream.txt`). |
 | `backend/open_webui/migrations/versions/flex0001_dup_email_repair.py` | **Fork-owned Alembic migration** (#35). Merges duplicate `user` rows that share a case-folded email onto one keeper, so upstream's unique-email index can build. A no-op on a clean DB; a restore guard for pre-2026-09-03 backups. Tested in `test/migrations/test_flex0001_dup_email_repair.py`. |
+| `backend/open_webui/routers/openai.py` (`curate_model_list`) | **Curated model list.** A connection's `OPENAI_API_CONFIGS` `model_ids` restricts the picker to those ids in that order, keeping the gateway's metadata. `model_names` sets display names. `model_meta` sets per-model `description`, `capabilities` and `defaultFeatureIds` (sent as `info.meta`, so `DEFAULT_MODEL_METADATA` fills in the rest and a workspace model with the same id replaces it). Infra uses `model_meta` to start chats on tool-capable models with web search and code execution on, and to describe each model in the picker. Tests: `test/test_model_curation.py`. |
+| `backend/open_webui/utils/flexion_defaults.py`, hook in `utils/middleware.py` | **Org-wide default system prompt.** Upstream merges `DEFAULT_MODEL_PARAMS` into each request but drops its `system` key, so a default system prompt reached no model. This applies it to every model without its own (a workspace model's prompt wins), before the user's own system prompt. Tests: `test/test_flexion_default_system_prompt.py`. |
 | `backend/open_webui/migrations/versions/3c9b0ca343fd_add_knowledge_directory_table.py` | `down_revision` re-pointed to `flex0001_dup_email_repair` so the graph has one head. **Do not restore upstream's value during a sync** (two heads = boot crash loop). |
 
 ### Frontend
