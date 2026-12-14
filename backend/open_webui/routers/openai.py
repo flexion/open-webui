@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import logging
 import re
@@ -187,14 +188,25 @@ def get_model_management_root_url(url: str, provider: str) -> str:
     return root_url
 
 
-def curate_model_list(fetched, model_ids: list, idx: int, model_names: dict | None = None) -> dict:
+# Per-model metadata keys a connection's model_meta may set (Flexion).
+MODEL_META_KEYS = ('description', 'capabilities', 'defaultFeatureIds')
+
+
+def curate_model_list(
+    fetched, model_ids: list, idx: int, model_names: dict | None = None, model_meta: dict | None = None
+) -> dict:
     """Restrict a fetched model list to model_ids, in model_ids order (Flexion allow-list).
 
     model_names optionally maps an id to the display name the picker shows.
+    model_meta optionally maps an id to picker metadata (MODEL_META_KEYS): a
+    description, capabilities, and the features a new chat starts with. It is
+    sent as info.meta, the shape a workspace model has, so DEFAULT_MODEL_METADATA
+    fills in what it leaves out and a workspace model with the same id replaces it.
     """
     data = fetched.get('data', []) if isinstance(fetched, dict) else (fetched or [])
     by_id = {m['id']: m for m in data if isinstance(m, dict) and m.get('id')}
     names = model_names if isinstance(model_names, dict) else {}
+    metas = model_meta if isinstance(model_meta, dict) else {}
     curated = []
     for model_id in model_ids:
         model = dict(
@@ -209,17 +221,24 @@ def curate_model_list(fetched, model_ids: list, idx: int, model_names: dict | No
         )
         if names.get(model_id):
             model['name'] = names[model_id]
+        meta = metas.get(model_id)
+        if isinstance(meta, dict):
+            meta = {key: copy.deepcopy(meta[key]) for key in MODEL_META_KEYS if meta.get(key) is not None}
+            if meta:
+                model['info'] = {'meta': meta}
         curated.append(model)
     return {'object': 'list', 'data': curated}
 
 
-async def _allow_listed_models(fetch, model_ids: list, idx: int, model_names: dict | None = None) -> dict:
+async def _allow_listed_models(
+    fetch, model_ids: list, idx: int, model_names: dict | None = None, model_meta: dict | None = None
+) -> dict:
     try:
         fetched = await fetch
     except Exception as e:
         log.warning('Allow-listed connection %s: model fetch failed, using bare ids: %s', idx, e)
         fetched = None
-    return curate_model_list(fetched, model_ids, idx, model_names)
+    return curate_model_list(fetched, model_ids, idx, model_names, model_meta)
 
 
 def get_provider_model_loaded_state(model: dict, provider: str, manual_model_ids: bool = False) -> bool | None:
@@ -709,6 +728,7 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
                                 model_ids,
                                 idx,
                                 api_config.get('model_names'),
+                                api_config.get('model_meta'),
                             )
                         )
                     )

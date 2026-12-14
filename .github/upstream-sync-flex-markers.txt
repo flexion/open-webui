@@ -43,3 +43,9 @@ Dockerfile	NODE_OPTIONS="--max-old-space-size=8192"
 # Gateway-aware provider icons and model allow-lists (curated model list).
 backend/open_webui/routers/openai.py	def curate_model_list
 backend/open_webui/routers/models.py	gateway ids are
+
+# Per-model picker metadata from OPENAI_API_CONFIGS model_meta.
+backend/open_webui/routers/openai.py	MODEL_META_KEYS
+
+# Org-wide default system prompt (DEFAULT_MODEL_PARAMS.system).
+backend/open_webui/utils/middleware.py	apply_default_system_prompt(form_data, model, metadata, user)
